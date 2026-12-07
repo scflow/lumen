@@ -1,0 +1,430 @@
+import { gpuServiceLabel } from './format';
+import type {
+  AiServerConfig,
+  AlertEvent,
+  AlertRule,
+  ContainerItem,
+  HistoryResponse,
+  HostRecord,
+  HostSnapshot,
+  HostSummary,
+  TabId,
+  ThemeMode,
+  TimeRange,
+} from './types';
+
+const VALID_TABS: TabId[] = [
+  'overview',
+  'compute',
+  'storage',
+  'diskio',
+  'network',
+  'gpu',
+  'containers',
+  'hosts',
+];
+const VALID_RANGES: TimeRange[] = ['15m', '1h', '6h', '24h', '7d'];
+
+class LumenStore {
+  tab = $state<TabId>('overview');
+  hostId = $state<string>('local');
+  range = $state<TimeRange>('1h');
+  theme = $state<ThemeMode>('dark');
+  connected = $state<boolean>(false);
+  version = $state<string>('0.1.0');
+
+  fleet = $state<HostSummary[]>([]);
+  hostRecords = $state<HostRecord[]>([]);
+  snapshots = $state<Record<string, HostSnapshot>>({});
+  history = $state<HistoryResponse | null>(null);
+  historyLoading = $state<boolean>(false);
+
+  aiConfigs = $state<AiServerConfig[]>([]);
+  alertRules = $state<AlertRule[]>([]);
+  alertEvents = $state<AlertEvent[]>([]);
+
+  commandOpen = $state<boolean>(false);
+  addHostOpen = $state<boolean>(false);
+  addHostTab = $state<'config' | 'ssh' | 'agent'>('config');
+  logContainer = $state<ContainerItem | null>(null);
+
+  openAddHost(tab: 'config' | 'ssh' | 'agent' = 'config') {
+    this.addHostTab = tab;
+    this.addHostOpen = true;
+  }
+
+  private es: EventSource | null = null;
+  private histAbort: AbortController | null = null;
+  private reconnectTimer: number | null = null;
+  private histTimer: number | null = null;
+
+  snapshot = $derived<HostSnapshot | null>(this.snapshots[this.hostId] ?? null);
+  currentHostSummary = $derived<HostSummary | null>(
+    this.fleet.find((h) => h.id === this.hostId) ?? null,
+  );
+
+  constructor() {
+    this.hydrateFromUrlAndStorage();
+  }
+
+  private hydrateFromUrlAndStorage() {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const t = params.get('tab');
+    if (t === 'system') this.tab = 'compute';
+    else if (t && VALID_TABS.includes(t as TabId)) this.tab = t as TabId;
+    const h = params.get('host');
+    if (h) this.hostId = h;
+    const r = params.get('range') as TimeRange | null;
+    if (r && VALID_RANGES.includes(r)) this.range = r;
+
+    try {
+      const savedTheme = localStorage.getItem('lumen_theme') as ThemeMode | null;
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        this.theme = savedTheme;
+      } else if (window.matchMedia('(prefers-color-scheme: light)').matches) {
+        this.theme = 'light';
+      }
+    } catch {}
+    this.applyTheme();
+  }
+
+  private syncUrl() {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    url.searchParams.set('tab', this.tab);
+    url.searchParams.set('host', this.hostId);
+    url.searchParams.set('range', this.range);
+    window.history.replaceState({}, '', url);
+  }
+
+  applyTheme() {
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', this.theme);
+    }
+  }
+
+  toggleTheme() {
+    this.theme = this.theme === 'dark' ? 'light' : 'dark';
+    try {
+      localStorage.setItem('lumen_theme', this.theme);
+    } catch {}
+    this.applyTheme();
+  }
+
+  setTab(tab: TabId) {
+    this.tab = tab;
+    this.syncUrl();
+    if (tab === 'hosts') {
+      this.fetchAlerts();
+      this.fetchHostRecords();
+    } else if (tab === 'gpu') {
+      this.fetchAiConfigs();
+    }
+  }
+
+  setHost(id: string) {
+    if (this.hostId === id) return;
+    this.hostId = id;
+    this.history = null;
+    this.syncUrl();
+    this.fetchSnapshot(id);
+    this.fetchHistory();
+  }
+
+  setRange(r: TimeRange) {
+    if (this.range === r) return;
+    this.range = r;
+    this.syncUrl();
+    this.fetchHistory();
+  }
+
+  start() {
+    this.fetchFleet();
+    this.fetchHostRecords();
+    this.fetchSnapshot(this.hostId);
+    this.fetchHistory();
+    this.fetchAiConfigs();
+    this.fetchAlerts();
+    this.connectStream();
+
+    // Periodic history refresh only when tab is visible
+    this.histTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        this.fetchHistory(true);
+      }
+    }, 20_000);
+  }
+
+  stop() {
+    this.es?.close();
+    this.es = null;
+    this.histAbort?.abort();
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.histTimer) clearInterval(this.histTimer);
+  }
+
+  private connectStream() {
+    this.es?.close();
+    const es = new EventSource('/api/v1/stream');
+    this.es = es;
+
+    es.onopen = () => {
+      this.connected = true;
+    };
+
+    es.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data) as
+          | { type: 'snapshot'; data: HostSnapshot }
+          | { type: 'fleet'; data: HostSummary[] }
+          | { type: 'alert'; data: AlertEvent };
+
+        if (msg.type === 'fleet') {
+          this.fleet = msg.data;
+          if (!msg.data.some((h) => h.id === this.hostId)) {
+            this.setHost('local');
+          }
+        } else if (msg.type === 'snapshot') {
+          const snap = msg.data;
+          this.snapshots = { ...this.snapshots, [snap.host_id]: snap };
+          if (snap.host_id === this.hostId) {
+            this.appendLiveTail(snap);
+          }
+        } else if (msg.type === 'alert') {
+          this.alertEvents = [msg.data, ...this.alertEvents].slice(0, 50);
+        }
+      } catch {}
+    };
+
+    es.onerror = () => {
+      this.connected = false;
+      es.close();
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = window.setTimeout(() => this.connectStream(), 3000);
+    };
+  }
+
+  private appendLiveTail(snap: HostSnapshot) {
+    if (!this.history || this.history.host_id !== snap.host_id) return;
+    const h = this.history;
+    const ts = Math.floor(snap.at_ms / 1000);
+    const bk = Math.max(1, h.bucket_sec);
+    const bucket = Math.floor(ts / bk) * bk;
+    const lastTs = h.timestamps.length > 0 ? h.timestamps[h.timestamps.length - 1] : 0;
+
+    const gpuUtil = snap.gpus.length
+      ? Math.max(...snap.gpus.map((g) => g.util_pct ?? 0))
+      : null;
+    const vramGb = snap.gpus.length
+      ? Number((snap.gpus.reduce((s, g) => s + g.vram_used_mb, 0) / 1024).toFixed(2))
+      : null;
+    const gpuPower = snap.gpus.some((g) => g.power_w != null)
+      ? Number(snap.gpus.reduce((s, g) => s + (g.power_w ?? 0), 0).toFixed(1))
+      : null;
+    const gpuTemp = snap.gpus.some((g) => g.temp_c != null)
+      ? Math.max(...snap.gpus.map((g) => g.temp_c ?? 0))
+      : null;
+
+    // Per-GPU current values & per-service VRAM map
+    const svcCurrent = new Map<string, number>();
+    for (const g of snap.gpus) {
+      for (const p of g.processes) {
+        if (p.used_vram_mb <= 0) continue;
+        const lbl = gpuServiceLabel(p);
+        svcCurrent.set(lbl, (svcCurrent.get(lbl) ?? 0) + p.used_vram_mb / 1024);
+      }
+    }
+
+    const oldLen = h.timestamps.length;
+    const isReplace = bucket <= lastTs && oldLen > 0;
+    const cap = 360;
+
+    const patchArr = <T,>(arr: T[] | undefined, val: T, fill: T): T[] => {
+      const base =
+        arr && arr.length === oldLen
+          ? arr.slice()
+          : [...Array(Math.max(0, oldLen - (arr?.length ?? 0))).fill(fill), ...(arr ?? [])].slice(
+              -oldLen,
+            );
+      if (isReplace) {
+        base[base.length - 1] = val;
+        return base;
+      }
+      base.push(val);
+      return base.length > cap ? base.slice(base.length - cap) : base;
+    };
+
+    const nextTimestamps = isReplace
+      ? h.timestamps
+      : [...h.timestamps, bucket].slice(-cap);
+
+    // Sync per-GPU series
+    const gpuKeys = new Set<string>([
+      ...Object.keys(h.gpu_series ?? {}),
+      ...snap.gpus.map((g) => String(g.index)),
+    ]);
+    const gpuByKey = new Map(snap.gpus.map((g) => [String(g.index), g]));
+    const nextGpuSeries: HistoryResponse['gpu_series'] = {};
+    for (const k of gpuKeys) {
+      const prev = h.gpu_series?.[k];
+      const g = gpuByKey.get(k);
+      nextGpuSeries[k] = {
+        util_pct: patchArr(prev?.util_pct, g?.util_pct ?? null, null),
+        vram_used_gb: patchArr(
+          prev?.vram_used_gb,
+          g ? Number((g.vram_used_mb / 1024).toFixed(2)) : null,
+          null,
+        ),
+        temp_c: patchArr(prev?.temp_c, g?.temp_c ?? null, null),
+        power_w: patchArr(prev?.power_w, g?.power_w ?? null, null),
+        fan_pct: patchArr(prev?.fan_pct, g?.fan_pct ?? null, null),
+        clock_mhz: patchArr(prev?.clock_mhz, g?.clock_mhz ?? null, null),
+        throttled: patchArr(
+          prev?.throttled,
+          g ? g.throttle_reasons.length > 0 : false,
+          false,
+        ),
+      };
+    }
+
+    // Sync per-service VRAM series (cap tracked services at 18)
+    const prevSvcs = h.gpu_services ?? {};
+    const svcKeys = new Set<string>(Object.keys(prevSvcs));
+    for (const lbl of svcCurrent.keys()) {
+      if (svcKeys.size < 18) svcKeys.add(lbl);
+    }
+    const nextGpuServices: Record<string, (number | null)[]> = {};
+    for (const k of svcKeys) {
+      const v = svcCurrent.get(k);
+      nextGpuServices[k] = patchArr(
+        prevSvcs[k],
+        v != null ? Number(v.toFixed(2)) : null,
+        null,
+      );
+    }
+
+    // Sync per-device disk I/O series
+    const diskKeys = new Set<string>([
+      ...Object.keys(h.disk_devices ?? {}),
+      ...snap.disk_io.devices.map((d) => d.device),
+    ]);
+    const diskByKey = new Map(snap.disk_io.devices.map((d) => [d.device, d]));
+    const nextDiskDevices: HistoryResponse['disk_devices'] = {};
+    for (const k of diskKeys) {
+      const prev = h.disk_devices?.[k];
+      const d = diskByKey.get(k);
+      nextDiskDevices[k] = {
+        read_mb_s: patchArr(prev?.read_mb_s, d?.read_mb_s ?? null, null),
+        write_mb_s: patchArr(prev?.write_mb_s, d?.write_mb_s ?? null, null),
+        util_pct: patchArr(prev?.util_pct, d?.util_pct ?? null, null),
+      };
+    }
+
+    this.history = {
+      ...h,
+      timestamps: nextTimestamps,
+      cpu: patchArr(h.cpu, snap.cpu.usage_pct, null),
+      mem_pct: patchArr(h.mem_pct, snap.memory.used_pct, null),
+      gpu_util: patchArr(h.gpu_util, gpuUtil, null),
+      vram_used_gb: patchArr(h.vram_used_gb, vramGb, null),
+      gpu_power: patchArr(h.gpu_power, gpuPower, null),
+      gpu_temp: patchArr(h.gpu_temp, gpuTemp, null),
+      disk_read: patchArr(h.disk_read, snap.disk_io.total_read_mb_s, null),
+      disk_write: patchArr(h.disk_write, snap.disk_io.total_write_mb_s, null),
+      net_rx: patchArr(h.net_rx, snap.network.rx_mb_s, null),
+      net_tx: patchArr(h.net_tx, snap.network.tx_mb_s, null),
+      gpu_series: nextGpuSeries,
+      gpu_services: nextGpuServices,
+      disk_devices: nextDiskDevices,
+    };
+  }
+
+  async fetchFleet() {
+    try {
+      const r = await fetch('/api/v1/fleet');
+      if (!r.ok) return;
+      const j = await r.json();
+      this.version = j.version ?? this.version;
+      this.fleet = j.hosts ?? [];
+    } catch {}
+  }
+
+  async fetchHostRecords() {
+    try {
+      const r = await fetch('/api/v1/hosts');
+      if (!r.ok) return;
+      const j = await r.json();
+      this.hostRecords = j.hosts ?? [];
+    } catch {}
+  }
+
+  async fetchSnapshot(id: string) {
+    try {
+      const r = await fetch(`/api/v1/hosts/${encodeURIComponent(id)}/snapshot`);
+      if (!r.ok) return;
+      const snap = (await r.json()) as HostSnapshot;
+      this.snapshots = { ...this.snapshots, [id]: snap };
+    } catch {}
+  }
+
+  async fetchHistory(silent = false) {
+    this.histAbort?.abort();
+    const ctrl = new AbortController();
+    this.histAbort = ctrl;
+    const reqHost = this.hostId;
+    const reqRange = this.range;
+    if (!silent) this.historyLoading = true;
+    try {
+      const r = await fetch(
+        `/api/v1/hosts/${encodeURIComponent(reqHost)}/history?range=${encodeURIComponent(reqRange)}`,
+        { signal: ctrl.signal },
+      );
+      if (!r.ok) return;
+      const data = (await r.json()) as HistoryResponse;
+      if (this.hostId === reqHost && this.range === reqRange) {
+        this.history = data;
+      }
+    } catch {
+      // Aborted or network blip
+    } finally {
+      if (this.histAbort === ctrl) this.historyLoading = false;
+    }
+  }
+
+  async fetchAiConfigs() {
+    try {
+      const r = await fetch('/api/v1/ai-servers');
+      if (r.ok) {
+        const j = await r.json();
+        this.aiConfigs = j.servers ?? [];
+      }
+    } catch {}
+  }
+
+  async fetchAlerts() {
+    try {
+      const r = await fetch('/api/v1/alerts');
+      if (r.ok) {
+        const j = await r.json();
+        this.alertRules = j.rules ?? [];
+        this.alertEvents = j.events ?? [];
+      }
+    } catch {}
+  }
+
+  async containerAction(id: string, action: 'start' | 'stop' | 'restart', hostId = this.hostId) {
+    const r = await fetch(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/containers/${encodeURIComponent(id)}/${action}`,
+      { method: 'POST' },
+    );
+    const j = await r.json().catch(() => ({ ok: r.ok }));
+    if (!r.ok) {
+      throw new Error(j.error || `Container ${action} failed`);
+    }
+    setTimeout(() => this.fetchSnapshot(hostId), 1200);
+    return j;
+  }
+}
+
+export const store = new LumenStore();

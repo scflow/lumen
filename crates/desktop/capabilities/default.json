@@ -1,0 +1,10 @@
+{
+  "$schema": "../../web/node_modules/@tauri-apps/cli/schema.json",
+  "identifier": "default",
+  "description": "Minimal capability for Lumen desktop window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "autostart:default"
+  ]
+}

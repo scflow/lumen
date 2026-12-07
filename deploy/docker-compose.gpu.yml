@@ -1,0 +1,4 @@
+# Opt-in NVIDIA GPU runtime override.
+services:
+  lumen:
+    runtime: nvidia

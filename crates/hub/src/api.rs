@@ -1,0 +1,914 @@
+//! Axum REST API, multiplexed SSE stream, container log streamer, and embedded Svelte SPA.
+
+use crate::storage::PendingSample;
+use crate::AppState;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures_util::StreamExt;
+use lumen_core::{
+    AgentIngestPayload, AiServerConfig, AlertRule, FleetResponse, HostMode, HostRecord,
+    SshConfigImportResult, SshImportOutcome, StreamEvent,
+};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use serde_json::json;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_stream::wrappers::BroadcastStream;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::CorsLayer;
+
+#[derive(RustEmbed)]
+#[folder = "../../web/dist"]
+struct WebAssets;
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let api = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/api/v1/fleet", get(get_fleet))
+        .route("/api/v1/hosts", get(list_hosts).post(create_host))
+        .route("/api/v1/hosts/test", post(test_host))
+        .route("/api/v1/hosts/ssh-config", get(discover_ssh_config))
+        .route("/api/v1/hosts/import-ssh-config", post(import_ssh_config))
+        .route("/api/v1/hosts/{id}", delete(delete_host))
+        .route("/api/v1/hosts/{id}/snapshot", get(get_host_snapshot))
+        .route("/api/v1/hosts/{id}/history", get(get_host_history))
+        .route("/api/v1/hosts/{id}/disk-scan", get(host_disk_scan))
+        .route(
+            "/api/v1/hosts/{host_id}/containers/{id}/{action}",
+            post(host_container_action),
+        )
+        .route(
+            "/api/v1/hosts/{host_id}/containers/{id}/logs",
+            get(host_container_logs),
+        )
+        .route(
+            "/api/v1/hosts/{host_id}/containers/{id}/logs/stream",
+            get(host_container_logs_stream),
+        )
+        .route("/api/v1/stream", get(sse_stream))
+        .route("/api/v1/containers/{id}/{action}", post(container_action))
+        .route("/api/v1/containers/{id}/logs", get(container_logs))
+        .route(
+            "/api/v1/containers/{id}/logs/stream",
+            get(container_logs_stream),
+        )
+        .route("/api/v1/ai-servers", get(list_ai_servers).post(create_ai_server))
+        .route("/api/v1/ai-servers/{id}", delete(delete_ai_server))
+        .route("/api/v1/alerts", get(get_alerts))
+        .route("/api/v1/alerts/rules", post(create_alert_rule))
+        .route("/api/v1/alerts/rules/{id}", delete(delete_alert_rule))
+        .route("/api/v1/ingest", post(agent_ingest))
+        .with_state(state);
+
+    Router::new()
+        .merge(api)
+        .fallback(serve_spa)
+        .layer(CorsLayer::permissive())
+        .layer(CompressionLayer::new())
+}
+
+async fn healthz() -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "name": "lumen",
+        "version": lumen_core::VERSION,
+    }))
+}
+
+async fn get_fleet(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let hosts = state.ring.fleet_summaries(Utc::now().timestamp_millis());
+    Json(FleetResponse {
+        version: lumen_core::VERSION.to_string(),
+        hosts,
+    })
+}
+
+async fn get_host_snapshot(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.ring.latest(&id) {
+        Some(snap) => Json(snap).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Host '{id}' has no snapshot yet") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct HistoryParams {
+    #[serde(default = "default_range")]
+    range: String,
+}
+
+fn default_range() -> String {
+    "1h".to_string()
+}
+
+async fn get_host_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<HistoryParams>,
+) -> Response {
+    let (span_s, _) = crate::storage::parse_range(&q.range);
+    let since_ts = Utc::now().timestamp() - span_s;
+    let (hot_pts, hot_disk, hot_gpu, hot_gpu_procs) = state.ring.hot_points_since(&id, since_ts);
+
+    let storage = state.storage.clone();
+    let range = q.range.clone();
+    let host_id = id.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        storage.query_history(
+            &host_id,
+            &range,
+            &hot_pts,
+            &hot_disk,
+            &hot_gpu,
+            &hot_gpu_procs,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(history)) => Json(history).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn sse_stream(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.events.subscribe();
+
+    // Emit initial fleet + local snapshot immediately on connect
+    let mut initial = Vec::new();
+    let fleet = state.ring.fleet_summaries(Utc::now().timestamp_millis());
+    if let Ok(json_str) = serde_json::to_string(&StreamEvent::Fleet(fleet)) {
+        initial.push(Ok(Event::default().event("message").data(json_str)));
+    }
+    if let Some(snap) = state.ring.latest("local") {
+        if let Ok(json_str) = serde_json::to_string(&StreamEvent::Snapshot(snap)) {
+            initial.push(Ok(Event::default().event("message").data(json_str)));
+        }
+    }
+
+    let live = BroadcastStream::new(rx).filter_map(|msg| async move {
+        match msg {
+            Ok(ev) => serde_json::to_string(&ev)
+                .ok()
+                .map(|s| Ok(Event::default().event("message").data(s))),
+            // Lagged slow client: skip stale frames automatically so Hub never OOMs.
+            Err(_) => None,
+        }
+    });
+
+    let stream = futures_util::stream::iter(initial).chain(live);
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+async fn container_action(
+    State(state): State<Arc<AppState>>,
+    Path((id, action)): Path<(String, String)>,
+) -> Response {
+    match state.collector.docker().action(&id, &action).await {
+        Ok(()) => Json(json!({ "ok": true, "id": id, "action": action })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogParams {
+    #[serde(default = "default_tail")]
+    tail: usize,
+}
+fn default_tail() -> usize {
+    200
+}
+
+async fn container_logs(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LogParams>,
+) -> Response {
+    match state.collector.docker().tail_logs(&id, q.tail.min(2000)).await {
+        Ok(lines) => Json(json!({ "id": id, "lines": lines })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn container_logs_stream(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LogParams>,
+) -> Response {
+    host_container_logs_stream(State(state), Path(("local".to_string(), id)), Query(q)).await
+}
+
+fn resolve_ssh_host(state: &AppState, host_id: &str) -> Result<HostRecord, Response> {
+    let list = state.storage.list_hosts().unwrap_or_default();
+    let Some(rec) = list.into_iter().find(|h| h.id == host_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Host '{host_id}' not found") })),
+        )
+            .into_response());
+    };
+    if rec.mode != HostMode::Ssh || rec.address.as_deref().unwrap_or("").is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Remote action requires an SSH-managed host" })),
+        )
+            .into_response());
+    }
+    Ok(rec)
+}
+
+async fn host_container_action(
+    State(state): State<Arc<AppState>>,
+    Path((host_id, id, action)): Path<(String, String, String)>,
+) -> Response {
+    if host_id == "local" {
+        return container_action(State(state), Path((id, action))).await;
+    }
+    let rec = match resolve_ssh_host(&state, &host_id) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let addr = rec.address.as_deref().unwrap_or("");
+    match crate::ssh_poller::remote_docker_action(addr, rec.ssh_key_path.as_deref(), &id, &action)
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true, "host_id": host_id, "id": id, "action": action }))
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn host_container_logs(
+    State(state): State<Arc<AppState>>,
+    Path((host_id, id)): Path<(String, String)>,
+    Query(q): Query<LogParams>,
+) -> Response {
+    if host_id == "local" {
+        return container_logs(State(state), Path(id), Query(q)).await;
+    }
+    let rec = match resolve_ssh_host(&state, &host_id) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let addr = rec.address.as_deref().unwrap_or("");
+    match crate::ssh_poller::remote_docker_logs_tail(
+        addr,
+        rec.ssh_key_path.as_deref(),
+        &id,
+        q.tail.min(2000),
+    )
+    .await
+    {
+        Ok(lines) => Json(json!({ "host_id": host_id, "id": id, "lines": lines })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn host_container_logs_stream(
+    State(state): State<Arc<AppState>>,
+    Path((host_id, id)): Path<(String, String)>,
+    Query(q): Query<LogParams>,
+) -> Response {
+    if host_id == "local" {
+        return match state.collector.docker().follow_logs(&id, q.tail.min(500)) {
+            Ok(stream) => {
+                let sse = stream.map(|line| Ok::<_, Infallible>(Event::default().data(line)));
+                Sse::new(sse)
+                    .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+                    .into_response()
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        };
+    }
+
+    let rec = match resolve_ssh_host(&state, &host_id) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let addr = rec.address.as_deref().unwrap_or("");
+    match crate::ssh_poller::remote_docker_logs_stream(
+        addr,
+        rec.ssh_key_path.as_deref(),
+        &id,
+        q.tail.min(500),
+    ) {
+        Ok(stream) => {
+            let sse = stream.map(|line| Ok::<_, Infallible>(Event::default().data(line)));
+            Sse::new(sse)
+                .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DiskScanQuery {
+    path: String,
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn host_disk_scan(
+    State(state): State<Arc<AppState>>,
+    Path(host_id): Path<String>,
+    Query(q): Query<DiskScanQuery>,
+) -> Response {
+    let key = (host_id.clone(), q.path.clone());
+    if !q.refresh {
+        if let Some(mut cached) = state
+            .disk_scan_cache
+            .read()
+            .expect("scan cache read")
+            .get(&key)
+            .cloned()
+        {
+            cached.cached = true;
+            return Json(cached).into_response();
+        }
+    }
+
+    let res = if host_id == "local" {
+        let p = q.path.clone();
+        let h = host_id.clone();
+        tokio::task::spawn_blocking(move || lumen_collector::disk_scan::scan_local_dir(&h, &p))
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!(e.to_string())))
+    } else {
+        let rec = match resolve_ssh_host(&state, &host_id) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let addr = rec.address.as_deref().unwrap_or("");
+        crate::ssh_poller::remote_disk_scan(&host_id, addr, rec.ssh_key_path.as_deref(), &q.path)
+            .await
+    };
+
+    match res {
+        Ok(result) => {
+            state
+                .disk_scan_cache
+                .write()
+                .expect("scan cache write")
+                .insert(key, result.clone());
+            Json(result).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ── Hosts Registry ───────────────────────────────────────────────────────────
+
+async fn list_hosts(State(state): State<Arc<AppState>>) -> Response {
+    match state.storage.list_hosts() {
+        Ok(hosts) => Json(json!({ "hosts": hosts })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateHostReq {
+    id: Option<String>,
+    name: String,
+    mode: HostMode,
+    address: Option<String>,
+    ssh_key_path: Option<String>,
+    os_family: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn create_host(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateHostReq>,
+) -> Response {
+    if req.mode == HostMode::Ssh {
+        let Some(addr) = req.address.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "SSH mode requires an address (e.g. root@192.168.1.1)" })),
+            )
+                .into_response();
+        };
+        if let Err(err) = crate::ssh_poller::parse_ssh_target(addr) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    let id = req
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| slugify(&req.name));
+    if id == "local" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "'local' is reserved for this hub" })),
+        )
+            .into_response();
+    }
+    let rec = HostRecord {
+        id,
+        name: req.name.trim().to_string(),
+        mode: req.mode,
+        address: req.address.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        ssh_key_path: req
+            .ssh_key_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        os_family: req.os_family.filter(|s| !s.is_empty() && s != "auto"),
+        tags: req.tags,
+        created_at: Utc::now().timestamp(),
+    };
+    if let Err(e) = state.storage.upsert_host(&rec) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    state.ring.ensure_host(&rec);
+    let _ = state.events.send(StreamEvent::Fleet(
+        state.ring.fleet_summaries(Utc::now().timestamp_millis()),
+    ));
+    (StatusCode::CREATED, Json(rec)).into_response()
+}
+
+#[derive(Deserialize)]
+struct TestHostReq {
+    address: String,
+    ssh_key_path: Option<String>,
+}
+
+async fn test_host(Json(req): Json<TestHostReq>) -> impl IntoResponse {
+    let result =
+        crate::ssh_poller::test_ssh_connection(&req.address, req.ssh_key_path.as_deref()).await;
+    Json(result)
+}
+
+async fn discover_ssh_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let existing = state.storage.list_hosts().unwrap_or_default();
+    let discovery = crate::ssh_config::discover_ssh_config(&existing);
+    Json(discovery)
+}
+
+#[derive(Deserialize, Default)]
+struct ImportSshConfigReq {
+    #[serde(default)]
+    aliases: Option<Vec<String>>,
+}
+
+async fn import_ssh_config(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<ImportSshConfigReq>>,
+) -> impl IntoResponse {
+    let requested: Option<std::collections::HashSet<String>> = body
+        .and_then(|Json(req)| req.aliases)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.into_iter().collect());
+
+    let existing = state.storage.list_hosts().unwrap_or_default();
+    let discovery = crate::ssh_config::discover_ssh_config(&existing);
+
+    let candidates: Vec<_> = discovery
+        .entries
+        .into_iter()
+        .filter(|c| match &requested {
+            Some(set) => set.contains(&c.alias),
+            None => c.skip_reason.is_none(),
+        })
+        .collect();
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let mut handles = Vec::with_capacity(candidates.len());
+
+    for cand in candidates {
+        let state = state.clone();
+        let sem = sem.clone();
+        handles.push(tokio::spawn(async move {
+            if cand.already_added {
+                return SshImportOutcome {
+                    alias: cand.alias,
+                    status: "exists".into(),
+                    host_id: None,
+                    os_family: None,
+                    detail: None,
+                    reason: Some("Already managed".into()),
+                };
+            }
+            if let Some(reason) = cand.skip_reason {
+                return SshImportOutcome {
+                    alias: cand.alias,
+                    status: "skipped".into(),
+                    host_id: None,
+                    os_family: None,
+                    detail: None,
+                    reason: Some(reason),
+                };
+            }
+
+            let _permit = sem.acquire_owned().await.ok();
+            // Probe using the SSH alias itself so OpenSSH honors IdentityFile, Port, ProxyJump, etc.
+            let probe = crate::ssh_poller::test_ssh_connection_timeout(&cand.alias, None, 7).await;
+            if !probe.ok {
+                return SshImportOutcome {
+                    alias: cand.alias,
+                    status: "skipped".into(),
+                    host_id: None,
+                    os_family: None,
+                    detail: None,
+                    reason: probe.error.or_else(|| Some("Unreachable".into())),
+                };
+            }
+
+            let id = slugify(&cand.alias);
+            if id == "local" {
+                return SshImportOutcome {
+                    alias: cand.alias,
+                    status: "skipped".into(),
+                    host_id: None,
+                    os_family: None,
+                    detail: None,
+                    reason: Some("'local' is reserved".into()),
+                };
+            }
+
+            let rec = HostRecord {
+                id: id.clone(),
+                name: cand.alias.clone(),
+                mode: HostMode::Ssh,
+                address: Some(cand.alias.clone()),
+                ssh_key_path: None,
+                os_family: probe.os_family.clone(),
+                tags: Vec::new(),
+                created_at: Utc::now().timestamp(),
+            };
+            if let Err(e) = state.storage.upsert_host(&rec) {
+                return SshImportOutcome {
+                    alias: cand.alias,
+                    status: "skipped".into(),
+                    host_id: None,
+                    os_family: None,
+                    detail: None,
+                    reason: Some(e.to_string()),
+                };
+            }
+            state.ring.ensure_host(&rec);
+            SshImportOutcome {
+                alias: cand.alias,
+                status: "imported".into(),
+                host_id: Some(id),
+                os_family: probe.os_family,
+                detail: probe.detail,
+                reason: None,
+            }
+        }));
+    }
+
+    let mut items = Vec::with_capacity(handles.len());
+    let mut imported = 0_u32;
+    let mut skipped = 0_u32;
+    let mut already_exists = 0_u32;
+
+    for h in handles {
+        if let Ok(outcome) = h.await {
+            match outcome.status.as_str() {
+                "imported" => imported += 1,
+                "exists" => already_exists += 1,
+                _ => skipped += 1,
+            }
+            items.push(outcome);
+        }
+    }
+
+    if imported > 0 {
+        let _ = state.events.send(StreamEvent::Fleet(
+            state.ring.fleet_summaries(Utc::now().timestamp_millis()),
+        ));
+    }
+
+    Json(SshConfigImportResult {
+        imported,
+        skipped,
+        already_exists,
+        items,
+    })
+}
+
+async fn delete_host(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if id == "local" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Cannot delete local hub" })),
+        )
+            .into_response();
+    }
+    let _ = state.storage.delete_host(&id);
+    state.ring.remove_host(&id);
+    let _ = state.events.send(StreamEvent::Fleet(
+        state.ring.fleet_summaries(Utc::now().timestamp_millis()),
+    ));
+    Json(json!({ "ok": true })).into_response()
+}
+
+// ── AI Servers ───────────────────────────────────────────────────────────────
+
+async fn list_ai_servers(State(state): State<Arc<AppState>>) -> Response {
+    match state.storage.list_ai_servers() {
+        Ok(servers) => Json(json!({ "servers": servers })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateAiReq {
+    name: String,
+    provider: String,
+    url: String,
+    #[serde(default = "default_local")]
+    host_id: String,
+}
+fn default_local() -> String {
+    "local".into()
+}
+
+async fn create_ai_server(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateAiReq>,
+) -> Response {
+    let cfg = AiServerConfig {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: req.name,
+        provider: req.provider,
+        url: req.url,
+        host_id: req.host_id,
+    };
+    if let Err(e) = state.storage.upsert_ai_server(&cfg) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    (StatusCode::CREATED, Json(cfg)).into_response()
+}
+
+async fn delete_ai_server(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let _ = state.storage.delete_ai_server(&id);
+    Json(json!({ "ok": true })).into_response()
+}
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+
+async fn get_alerts(State(state): State<Arc<AppState>>) -> Response {
+    let rules = state.storage.list_alert_rules().unwrap_or_default();
+    let events = state.storage.list_alert_events(50).unwrap_or_default();
+    Json(json!({ "rules": rules, "events": events })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateAlertRuleReq {
+    name: String,
+    #[serde(default = "default_star")]
+    host_id: String,
+    metric: String,
+    threshold: f32,
+    #[serde(default = "default_dur")]
+    duration_s: u32,
+    webhook_url: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+fn default_star() -> String {
+    "*".into()
+}
+fn default_dur() -> u32 {
+    30
+}
+fn default_true() -> bool {
+    true
+}
+
+async fn create_alert_rule(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateAlertRuleReq>,
+) -> Response {
+    let rule = AlertRule {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: req.name,
+        host_id: req.host_id,
+        metric: req.metric,
+        threshold: req.threshold,
+        duration_s: req.duration_s,
+        webhook_url: req.webhook_url.filter(|s| !s.trim().is_empty()),
+        enabled: req.enabled,
+    };
+    if let Err(e) = state.storage.upsert_alert_rule(&rule) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    (StatusCode::CREATED, Json(rule)).into_response()
+}
+
+async fn delete_alert_rule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let _ = state.storage.delete_alert_rule(&id);
+    Json(json!({ "ok": true })).into_response()
+}
+
+// ── Agent Push Ingestion ─────────────────────────────────────────────────────
+
+async fn agent_ingest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AgentIngestPayload>,
+) -> Response {
+    if let Some(expected) = &state.agent_token {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        if auth != Some(expected.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Invalid agent bearer token" })),
+            )
+                .into_response();
+        }
+    }
+
+    let snap = payload.snapshot;
+    let host_id = snap.host_id.clone();
+
+    // Auto-register agent host on first push so onboarding is literally one command
+    let rec = HostRecord {
+        id: host_id.clone(),
+        name: snap.hostname.clone(),
+        mode: HostMode::Agent,
+        address: None,
+        ssh_key_path: None,
+        os_family: Some(snap.os_family.clone()),
+        tags: Vec::new(),
+        created_at: Utc::now().timestamp(),
+    };
+    let _ = state.storage.upsert_host(&rec);
+    state.ring.ensure_host(&rec);
+
+    let pending = PendingSample {
+        host_id: host_id.clone(),
+        point: snap.to_metric_point(),
+        disk_points: snap.to_disk_io_points(),
+        gpu_points: snap.to_gpu_points(),
+        gpu_proc_points: snap.to_gpu_proc_points(),
+    };
+    let _ = state.write_tx.try_send(pending);
+
+    let rules = state.storage.list_alert_rules().unwrap_or_default();
+    for ev in state.alerts.evaluate(&snap, &rules, &state.storage) {
+        let _ = state.events.send(StreamEvent::Alert(ev));
+    }
+
+    state.ring.push_snapshot(snap.clone(), HostMode::Agent);
+    let _ = state.events.send(StreamEvent::Snapshot(snap));
+    let _ = state.events.send(StreamEvent::Fleet(
+        state.ring.fleet_summaries(Utc::now().timestamp_millis()),
+    ));
+
+    Json(json!({ "ok": true, "host_id": host_id })).into_response()
+}
+
+// ── Embedded Svelte SPA Static Server ────────────────────────────────────────
+
+async fn serve_spa(uri: Uri) -> Response {
+    let raw = uri.path().trim_start_matches('/');
+    let path = if raw.is_empty() { "index.html" } else { raw };
+
+    if let Some(file) = WebAssets::get(path) {
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        let cache = if path.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                (header::CACHE_CONTROL, cache.to_string()),
+            ],
+            file.data,
+        )
+            .into_response();
+    }
+
+    // SPA fallback to index.html for client-side routes
+    match WebAssets::get("index.html") {
+        Some(file) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            file.data,
+        )
+            .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Lumen frontend bundle not built yet (run `npm run build` in `web/`).",
+        )
+            .into_response(),
+    }
+}
+
+fn slugify(s: &str) -> String {
+    let slug: String = s
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        trimmed
+    }
+}

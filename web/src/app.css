@@ -1,0 +1,297 @@
+@import "tailwindcss";
+@import "uplot/dist/uPlot.min.css";
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f5f7;
+  --sidebar: #ededf0;
+  --surface: #ffffff;
+  --surface-muted: #f7f7f9;
+  --surface-hover: #efefef;
+  --surface-active: #e5e5ea;
+  --border: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.14);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.035);
+  --shadow-modal: 0 20px 50px -12px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  --ink: #1d1d1f;
+  --ink-secondary: #515154;
+  --ink-muted: #86868b;
+  --accent: #0071e3;
+  --accent-hover: #0077ed;
+  --accent-soft: rgba(0, 113, 227, 0.10);
+  --ok: #248a3d;
+  --ok-dot: #28cd41;
+  --ok-soft: rgba(40, 205, 65, 0.12);
+  --warn: #b25000;
+  --warn-dot: #ff9500;
+  --warn-soft: rgba(255, 149, 0, 0.13);
+  --crit: #d70015;
+  --crit-dot: #ff3b30;
+  --crit-soft: rgba(255, 59, 48, 0.12);
+  --chart-1: #0071e3;
+  --chart-2: #6e6e73;
+  --chart-3: #28cd41;
+  --chart-4: #ff9500;
+  --chart-grid: rgba(0, 0, 0, 0.055);
+  --chart-axis: #86868b;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f0f11;
+  --sidebar: #141416;
+  --surface: #18181b;
+  --surface-muted: #1e1e22;
+  --surface-hover: #242429;
+  --surface-active: #2a2a30;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-modal: 0 24px 60px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.10);
+  --ink: #f5f5f7;
+  --ink-secondary: #a1a1a6;
+  --ink-muted: #6e6e73;
+  --accent: #2997ff;
+  --accent-hover: #40a3ff;
+  --accent-soft: rgba(41, 151, 255, 0.14);
+  --ok: #30d158;
+  --ok-dot: #30d158;
+  --ok-soft: rgba(48, 209, 88, 0.14);
+  --warn: #ff9f0a;
+  --warn-dot: #ff9f0a;
+  --warn-soft: rgba(255, 159, 10, 0.14);
+  --crit: #ff453a;
+  --crit-dot: #ff453a;
+  --crit-soft: rgba(255, 69, 58, 0.14);
+  --chart-1: #2997ff;
+  --chart-2: #8e8e93;
+  --chart-3: #30d158;
+  --chart-4: #ff9f0a;
+  --chart-grid: rgba(255, 255, 255, 0.06);
+  --chart-axis: #7a7a80;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--ink);
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.mono {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-card);
+}
+
+.card-clickable {
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+  cursor: pointer;
+}
+
+.card-clickable:hover {
+  border-color: var(--border-strong);
+}
+
+.seg-track {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+}
+
+.seg-btn {
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.seg-btn:hover {
+  color: var(--ink);
+}
+
+.seg-btn[data-active="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--accent);
+  color: #ffffff;
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, opacity 0.14s ease;
+}
+
+.btn-primary:hover {
+  background: var(--accent-hover);
+}
+
+.btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.btn-ghost:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.btn-ghost:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.field {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--ink);
+  padding: 7px 10px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.field:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.field::placeholder {
+  color: var(--ink-muted);
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.tag-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.tag-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.tag-crit {
+  background: var(--crit-soft);
+  color: var(--crit);
+}
+
+.tag-neutral {
+  background: var(--surface-muted);
+  color: var(--ink-secondary);
+}
+
+.tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.tbl thead tr {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+}
+
+.tbl th {
+  padding: 8px 14px;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.tbl td {
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.tbl tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.tbl tbody tr:hover {
+  background: var(--surface-muted);
+}
+
+.tbl th.text-right,
+.tbl td.text-right {
+  text-align: right;
+}
+
+.uplot {
+  font-family: inherit !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
+  }
+}

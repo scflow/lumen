@@ -1,0 +1,45 @@
+{
+  "$schema": "../../web/node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Lumen",
+  "version": "0.1.0",
+  "identifier": "dev.lumen.monitor",
+  "mainBinaryName": "Lumen",
+  "build": {
+    "beforeBuildCommand": "npm --prefix ../web run build",
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "publisher": "Lumen",
+    "shortDescription": "Lightweight Homelab & GPU Telemetry Monitor",
+    "longDescription": "High-performance, low-footprint homelab, Docker, and direct-NVML GPU telemetry monitor powered by Rust and Svelte.",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "startMenuFolder": "Lumen"
+      },
+      "wix": {
+        "language": "zh-CN"
+      }
+    }
+  }
+}

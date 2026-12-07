@@ -1,0 +1,13 @@
+# WSL2 / Docker Desktop override with local port forwarding.
+# Start with: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.wsl.yml -f deploy/docker-compose.gpu.yml up -d --build
+services:
+  lumen:
+    network_mode: !reset null
+    ports:
+      - "127.0.0.1:9800:9800"
+      - "127.0.0.1:9810:9810"
+    environment:
+      SSH_DIR: /root/.ssh
+    # Optional: mount your SSH config & keys to enable SSH Config auto-import inside Docker:
+    # volumes:
+    #   - homelab-monitor-ssh:/root/.ssh:ro

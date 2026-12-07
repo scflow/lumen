@@ -1,0 +1,309 @@
+//! Lumen Desktop — native Windows application powered by Tauri v2 (WebView2)
+//! with embedded in-process Lumen Hub, system tray, single-instance guard,
+//! close-to-tray background telemetry, and one-click Windows autostart.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use lumen_hub::{start_hub, EmbeddedHub, HubConfig};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tracing::{error, info, warn};
+
+struct HubState {
+    hub: Mutex<Option<EmbeddedHub>>,
+    url: String,
+    data_dir: PathBuf,
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn resolve_data_dir(app: &AppHandle) -> PathBuf {
+    if let Ok(custom) = std::env::var("LUMEN_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    let target = std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join("Lumen").join("data"))
+        .or_else(|| app.path().app_local_data_dir().ok().map(|p| p.join("data")))
+        .unwrap_or_else(|| PathBuf::from("./data"));
+
+    seed_existing_data_if_needed(&target);
+    target
+}
+
+/// On first launch of the installed desktop app, seamlessly copy any previously
+/// imported hosts (`meta.db`) and weekly metric shards (`metrics-*.db`) from the
+/// workspace `data` directory so existing configuration & history carry over.
+fn seed_existing_data_if_needed(target: &Path) {
+    if target.join("meta.db").exists() {
+        return;
+    }
+    let Some(seed_raw) = option_env!("LUMEN_SEED_DATA_DIR") else {
+        return;
+    };
+    let seed_dir = Path::new(seed_raw);
+    if !seed_dir.join("meta.db").exists() {
+        return;
+    }
+    if let Err(err) = std::fs::create_dir_all(target) {
+        warn!(%err, dir = %target.display(), "Failed to create AppData directory for seed copy");
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(seed_dir) else {
+        return;
+    };
+    let mut copied = 0_usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("meta.db") || name.starts_with("metrics-") {
+            let dest = target.join(&name);
+            if !dest.exists() && std::fs::copy(&path, &dest).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    if copied > 0 {
+        info!(
+            copied,
+            from = %seed_dir.display(),
+            to = %target.display(),
+            "Seeded initial desktop telemetry database from existing Lumen data"
+        );
+    }
+}
+
+fn open_folder(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "lumen_desktop=info,lumen_hub=info,lumen_collector=info".into()),
+        )
+        .init();
+
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    tauri::Builder::default()
+        // Single-instance MUST be registered first so a second launch wakes the existing window.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let data_dir = resolve_data_dir(&handle);
+
+            // Loopback-only embedded Hub (fixed preferred port 19900 so WebView2 localStorage
+            // persists theme/language cleanly, with automatic fallback if busy).
+            let cfg = HubConfig {
+                bind_ip: [127, 0, 0, 1],
+                port: env_parse("LUMEN_DESKTOP_PORT", 19900),
+                fallback_ports: true,
+                mcp_port: env_parse("LUMEN_MCP_PORT", 0),
+                sample_secs: env_parse("LUMEN_SAMPLE_SECS", 2).max(1),
+                ssh_interval_secs: env_parse("LUMEN_SSH_INTERVAL_SECS", 8).max(3),
+                retention_days: env_parse("LUMEN_RETENTION_DAYS", 90),
+                data_dir: data_dir.clone(),
+                host_root: None,
+                agent_token: None,
+            };
+
+            // Run `start_hub` on a Tokio worker thread (never the main UI thread):
+            // `sysinfo` uses Windows COM in MTA mode, while WebView2 / OLE requires STA on the GUI thread.
+            let hub = tauri::async_runtime::block_on(tauri::async_runtime::spawn(start_hub(cfg)))
+                .map_err(|e| std::io::Error::other(format!("Hub startup task failed: {e}")))?
+                .map_err(|e| {
+                    std::io::Error::other(format!("Failed to start embedded Lumen Hub: {e}"))
+                })?;
+            let hub_url = hub.url();
+            info!(url = %hub_url, data_dir = %data_dir.display(), "Embedded Lumen Hub ready");
+
+            app.manage(HubState {
+                hub: Mutex::new(Some(hub)),
+                url: hub_url.clone(),
+                data_dir: data_dir.clone(),
+            });
+
+            // Build native system tray with show/hide, autostart toggle, data folder, and clean exit
+            let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+            let mi_show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let mi_hide = MenuItem::with_id(app, "hide", "最小化到托盘", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let mi_autostart = CheckMenuItem::with_id(
+                app,
+                "autostart",
+                "开机自动启动",
+                true,
+                autostart_enabled,
+                None::<&str>,
+            )?;
+            let mi_data = MenuItem::with_id(app, "open_data", "打开数据目录", true, None::<&str>)?;
+            let mi_browser =
+                MenuItem::with_id(app, "open_browser", "在浏览器中打开", true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let mi_quit = MenuItem::with_id(app, "quit", "退出 Lumen", true, None::<&str>)?;
+
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &mi_show,
+                    &mi_hide,
+                    &sep1,
+                    &mi_autostart,
+                    &mi_data,
+                    &mi_browser,
+                    &sep2,
+                    &mi_quit,
+                ],
+            )?;
+
+            let autostart_item = mi_autostart.clone();
+            let mut tray_builder = TrayIconBuilder::with_id("lumen-tray")
+                .tooltip("Lumen · Homelab Telemetry")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                })
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "hide" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.hide();
+                        }
+                    }
+                    "autostart" => {
+                        let mgr = app.autolaunch();
+                        let currently = mgr.is_enabled().unwrap_or(false);
+                        let res = if currently {
+                            mgr.disable()
+                        } else {
+                            mgr.enable()
+                        };
+                        match res {
+                            Ok(()) => {
+                                let now = mgr.is_enabled().unwrap_or(!currently);
+                                let _ = autostart_item.set_checked(now);
+                                info!(enabled = now, "Updated Windows autostart setting");
+                            }
+                            Err(err) => {
+                                error!(%err, "Failed to toggle autostart");
+                            }
+                        }
+                    }
+                    "open_data" => {
+                        let st = app.state::<HubState>();
+                        open_folder(&st.data_dir);
+                    }
+                    "open_browser" => {
+                        let st = app.state::<HubState>();
+                        open_url_in_browser(&st.url);
+                    }
+                    "quit" => {
+                        info!("Exiting Lumen Desktop — flushing metrics to disk");
+                        let st = app.state::<HubState>();
+                        let taken = st.hub.lock().ok().and_then(|mut g| g.take());
+                        if let Some(hub) = taken {
+                            tauri::async_runtime::block_on(hub.shutdown());
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
+
+            // Create main native window pointing directly at embedded Lumen Hub
+            let parsed_url = url::Url::parse(&hub_url)?;
+            let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
+                .title("Lumen")
+                .inner_size(1360.0, 860.0)
+                .min_inner_size(960.0, 640.0)
+                .center()
+                .visible(!start_minimized)
+                .build()?;
+
+            if !start_minimized {
+                let _ = win.set_focus();
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Clicking the top-right × hides to the system tray instead of killing telemetry
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Lumen Desktop");
+}

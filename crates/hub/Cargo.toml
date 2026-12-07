@@ -1,0 +1,27 @@
+[package]
+name = "lumen-hub"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lumen-core.workspace = true
+lumen-collector.workspace = true
+
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+mime_guess.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

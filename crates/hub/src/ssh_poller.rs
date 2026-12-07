@@ -1,0 +1,1993 @@
+//! Remote SSH poller with OpenSSH ControlMaster multiplexing (on Unix),
+//! direct `libnvidia-ml.so.1` NVML C API probing (avoiding nvidia-smi),
+//! per-core CPU + htop top processes, physical disk grouping (`lsblk`),
+//! full network + listening ports (`ss`), rich Docker inspect/stats + remote control/logs,
+//! on-demand directory scanner (`du -x`), and Python-free OpenWrt `ubus` probing.
+
+use crate::storage::PendingSample;
+use crate::AppState;
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use futures_util::Stream;
+use lumen_collector::disk_io::DiskIoCollector;
+use lumen_core::{
+    is_virtual_mount, ContainerItem, CpuSnapshot, DiskIoSnapshot, DiskScanEntry, DiskScanResult,
+    DockerSnapshot, GpuDevice, HostMode, HostRecord, HostSnapshot, HostTestResult,
+    ListeningPort, MemorySnapshot, MountUsage, NetIface, NetworkSnapshot, PhysicalDisk,
+    ProcessItem, StreamEvent,
+};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+const DETECT_SCRIPT: &str = r#"
+echo "HOST=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo unknown)"
+echo "ARCH=$(uname -m 2>/dev/null || echo unknown)"
+if [ -r /etc/os-release ]; then
+  . /etc/os-release 2>/dev/null || true
+  echo "OS_ID=${ID:-linux}"
+  echo "OS_LIKE=${ID_LIKE:-}"
+  echo "OS_PRETTY=${PRETTY_NAME:-${NAME:-Linux}}"
+fi
+command -v ubus >/dev/null 2>&1 && echo "HAS_UBUS=1" || true
+command -v docker >/dev/null 2>&1 && echo "HAS_DOCKER=1" || true
+([ -e /dev/nvidiactl ] || command -v nvidia-smi >/dev/null 2>&1) && echo "HAS_GPU=1" || true
+exit 0
+"#;
+
+const OPENWRT_PROBE_SCRIPT: &str = r#"#!/bin/sh
+[ -r /usr/share/libubox/jshn.sh ] || { echo 'missing jshn.sh' >&2; exit 1; }
+board=$(ubus -S -t 3 call system board) || exit 1
+info=$(ubus -S -t 3 call system info) || exit 1
+cpu_start=$(grep '^cpu' /proc/stat)
+sleep 1
+cpu_end=$(grep '^cpu' /proc/stat)
+. /usr/share/libubox/jshn.sh
+json_init
+json_add_string board "$board"
+json_add_string info "$info"
+json_add_string cpu_start "$cpu_start"
+json_add_string cpu_end "$cpu_end"
+json_add_int cores "$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+json_add_string arch "$(uname -m 2>/dev/null)"
+json_add_string kernel "$(uname -r 2>/dev/null)"
+json_add_string devices "$(ubus -S -t 3 call network.device status 2>/dev/null)"
+json_add_string interfaces "$(ubus -S -t 3 call network.interface dump 2>/dev/null)"
+json_add_string disks "$(df -kPT 2>/dev/null)"
+json_add_string temperature "$(
+  for s in /sys/class/thermal/thermal_zone*/temp; do
+    if [ -r "$s" ]; then cat "$s"; break; fi
+  done
+)"
+json_dump
+"#;
+
+/// Single-roundtrip Linux probe: uses Python3 ctypes -> `libnvidia-ml.so.1` direct NVML C API
+/// whenever available (avoiding `nvidia-smi` fork!), falling back cleanly only when needed.
+const LINUX_PROBE_SCRIPT: &str = r#"#!/bin/sh
+echo "===META==="
+hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null
+uname -m 2>/dev/null
+uname -r 2>/dev/null
+if [ -r /etc/os-release ]; then
+  . /etc/os-release 2>/dev/null
+  echo "${PRETTY_NAME:-${NAME:-Linux}}"
+  echo "${ID:-linux}"
+else
+  echo "Linux"
+  echo "linux"
+fi
+cat /proc/uptime 2>/dev/null | awk '{print int($1)}'
+grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1
+grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ //'
+cat /proc/loadavg 2>/dev/null
+(cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null || cat /sys/devices/virtual/dmi/id/board_name 2>/dev/null || echo "") | tr -d '\0\r\n'; echo ""
+grep -m1 'cpu MHz' /proc/cpuinfo 2>/dev/null | awk -F: '{print int($2)}' || echo ""
+grep -m1 'cpu cores' /proc/cpuinfo 2>/dev/null | awk -F: '{print int($2)}' || echo ""
+
+echo "===CPU_START==="
+grep '^cpu' /proc/stat 2>/dev/null
+sleep 1
+echo "===CPU_END==="
+grep '^cpu' /proc/stat 2>/dev/null
+
+echo "===MEM==="
+cat /proc/meminfo 2>/dev/null
+
+echo "===TEMP==="
+for hw in /sys/class/hwmon/hwmon*; do
+  n=$(cat "$hw/name" 2>/dev/null)
+  case "$n" in
+    coretemp|k10temp|zenpower|acpitz|cpu_thermal)
+      for t in "$hw"/temp*_input; do
+        if [ -r "$t" ]; then cat "$t"; break 2; fi
+      done ;;
+  esac
+done
+for s in /sys/class/thermal/thermal_zone*/temp; do
+  if [ -r "$s" ]; then cat "$s"; break; fi
+done
+
+echo "===PROCS==="
+ps -eo pid=,user:20=,pcpu=,pmem=,rss=,stat=,comm=,args= --sort=-pcpu 2>/dev/null | head -n 30
+echo "---MEMPROCS---"
+ps -eo pid=,user:20=,pcpu=,pmem=,rss=,stat=,comm=,args= --sort=-rss 2>/dev/null | head -n 20
+
+echo "===DF==="
+df -PTk 2>/dev/null | tail -n +2
+
+echo "===LSBLK==="
+lsblk -b -P -o NAME,TYPE,SIZE,MODEL,TRAN,ROTA,SERIAL,MOUNTPOINT,PKNAME 2>/dev/null || true
+
+echo "===DISKSTATS==="
+cat /proc/diskstats 2>/dev/null
+
+echo "===NET==="
+cat /proc/net/dev 2>/dev/null | tail -n +3
+echo "===NET_IP==="
+ip -o addr show 2>/dev/null || true
+echo "===NET_LINK==="
+ip -o link show 2>/dev/null || true
+echo "===NET_ROUTE==="
+ip route show default 2>/dev/null | head -n 2 || true
+echo "===NET_DNS==="
+grep '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | head -n 4 || true
+echo "===NET_SPEED==="
+for f in /sys/class/net/*/speed; do
+  [ -r "$f" ] || continue
+  d=$(basename "$(dirname "$f")")
+  v=$(cat "$f" 2>/dev/null)
+  [ -n "$v" ] && echo "$d=$v"
+done
+echo "===PORTS==="
+ss -tulnpH 2>/dev/null | head -n 60 || true
+
+echo "===DOCKER==="
+if command -v docker >/dev/null 2>&1; then
+  docker version --format 'VER:{{.Server.Version}}' 2>/dev/null || true
+  docker ps -a --no-trunc --format 'PS:{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.Ports}}' 2>/dev/null || true
+  cids=$(docker ps -aq 2>/dev/null)
+  if [ -n "$cids" ]; then
+    docker inspect --format 'INS:{{.Id}}|{{.Created}}|{{.State.StartedAt}}|{{.State.FinishedAt}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.HostConfig.RestartPolicy.Name}}|{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' $cids 2>/dev/null || true
+  fi
+  rcids=$(docker ps -q 2>/dev/null)
+  if [ -n "$rcids" ]; then
+    docker stats --no-stream --no-trunc --format 'MET:{{.ID}}|{{.CPUPerc}}|{{.MemUsage}}' $rcids 2>/dev/null || true
+  fi
+fi
+
+echo "===GPU_NVML==="
+if command -v python3 >/dev/null 2>&1; then
+python3 - <<'PY' 2>/dev/null || true
+import ctypes, json, os
+
+def load_nvml():
+    for name in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            pass
+    return None
+
+lib = load_nvml()
+if lib is None or lib.nvmlInit_v2() != 0:
+    raise SystemExit(0)
+
+class Mem(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+class Util(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+class ProcV3(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong),
+                ("gpuInstanceId", ctypes.c_uint), ("computeInstanceId", ctypes.c_uint)]
+
+class ProcV2(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong)]
+
+def proc_name(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            parts = [p.decode("utf-8", "replace") for p in f.read().split(b"\0") if p]
+        if parts:
+            cmd = " ".join(parts)
+            return cmd[:120]
+    except Exception:
+        pass
+    try:
+        with open(f"/proc/{pid}/comm", "r") as f:
+            return f.read().strip()
+    except Exception:
+        return f"pid-{pid}"
+
+def proc_container(pid):
+    try:
+        with open(f"/proc/{pid}/cgroup", "r") as f:
+            txt = f.read()
+        for tok in ("docker-", "/docker/"):
+            idx = txt.find(tok)
+            if idx != -1:
+                rest = txt[idx + len(tok):]
+                cid = rest.split(".")[0].split("/")[0].strip()
+                if len(cid) >= 12:
+                    return cid[:12]
+    except Exception:
+        pass
+    return None
+
+def get_procs(dev, fn_base, kind):
+    out = []
+    for suffix, cls in (("_v3", ProcV3), ("_v2", ProcV2), ("", ProcV2)):
+        fn = getattr(lib, fn_base + suffix, None)
+        if fn is None:
+            continue
+        cnt = ctypes.c_uint(64)
+        arr = (cls * 64)()
+        rc = fn(dev, ctypes.byref(cnt), arr)
+        if rc == 7 and cnt.value > 0:  # INSUFFICIENT_SIZE
+            n = min(cnt.value, 256)
+            arr = (cls * n)()
+            cnt = ctypes.c_uint(n)
+            rc = fn(dev, ctypes.byref(cnt), arr)
+        if rc == 0:
+            for i in range(cnt.value):
+                mem_b = arr[i].usedGpuMemory
+                mb = 0.0 if mem_b == 0xFFFFFFFFFFFFFFFF else round(mem_b / 1048576.0, 1)
+                pid = int(arr[i].pid)
+                out.append({"pid": pid, "name": proc_name(pid), "container": proc_container(pid),
+                            "kind": kind, "used_vram_mb": mb})
+            return out
+    return out
+
+def decode_throttle(mask):
+    bits = [(0x0000000000000004, "power_cap"), (0x0000000000000008, "hw_slowdown"),
+            (0x0000000000000020, "sw_thermal"), (0x0000000000000040, "hw_thermal"),
+            (0x0000000000000080, "hw_power_brake")]
+    return [name for bit, name in bits if mask & bit]
+
+drv_buf = ctypes.create_string_buffer(80)
+drv = drv_buf.value.decode() if lib.nvmlSystemGetDriverVersion(drv_buf, 80) == 0 else None
+
+count = ctypes.c_uint(0)
+if lib.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
+    lib.nvmlShutdown()
+    raise SystemExit(0)
+
+gpus = []
+for idx in range(count.value):
+    dev = ctypes.c_void_p()
+    if lib.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(dev)) != 0:
+        continue
+    nbuf = ctypes.create_string_buffer(96)
+    name = nbuf.value.decode("utf-8", "replace") if lib.nvmlDeviceGetName(dev, nbuf, 96) == 0 else f"GPU {idx}"
+    ubuf = ctypes.create_string_buffer(96)
+    uuid = ubuf.value.decode("utf-8", "replace") if lib.nvmlDeviceGetUUID(dev, ubuf, 96) == 0 else ""
+
+    pci_buf = ctypes.create_string_buffer(128)
+    pci_bus = pci_buf.raw[:16].split(b"\0", 1)[0].decode("utf-8", "replace") if lib.nvmlDeviceGetPciInfo_v3(dev, pci_buf) == 0 else None
+
+    mem = Mem()
+    v_used, v_tot = (round(mem.used / 1048576.0, 1), round(mem.total / 1048576.0, 1)) if lib.nvmlDeviceGetMemoryInfo(dev, ctypes.byref(mem)) == 0 else (0.0, 0.0)
+
+    ut = Util()
+    g_u, m_u = (float(ut.gpu), float(ut.memory)) if lib.nvmlDeviceGetUtilizationRates(dev, ctypes.byref(ut)) == 0 else (None, None)
+
+    v1, v2 = ctypes.c_uint(0), ctypes.c_uint(0)
+    enc = float(v1.value) if lib.nvmlDeviceGetEncoderUtilization(dev, ctypes.byref(v1), ctypes.byref(v2)) == 0 else None
+    dec = float(v1.value) if lib.nvmlDeviceGetDecoderUtilization(dev, ctypes.byref(v1), ctypes.byref(v2)) == 0 else None
+    temp = float(v1.value) if lib.nvmlDeviceGetTemperature(dev, 0, ctypes.byref(v1)) == 0 else None
+    pwr = round(v1.value / 1000.0, 1) if lib.nvmlDeviceGetPowerUsage(dev, ctypes.byref(v1)) == 0 else None
+    plim = round(v1.value / 1000.0, 1) if lib.nvmlDeviceGetEnforcedPowerLimit(dev, ctypes.byref(v1)) == 0 else None
+    fan = int(v1.value) if lib.nvmlDeviceGetFanSpeed(dev, ctypes.byref(v1)) == 0 else None
+    clk = int(v1.value) if lib.nvmlDeviceGetClockInfo(dev, 0, ctypes.byref(v1)) == 0 else None
+    mclk = int(v1.value) if lib.nvmlDeviceGetClockInfo(dev, 2, ctypes.byref(v1)) == 0 else None
+    maxclk = int(v1.value) if lib.nvmlDeviceGetMaxClockInfo(dev, 0, ctypes.byref(v1)) == 0 else None
+    pgen = int(v1.value) if lib.nvmlDeviceGetCurrPcieLinkGeneration(dev, ctypes.byref(v1)) == 0 else None
+    pwid = int(v1.value) if lib.nvmlDeviceGetCurrPcieLinkWidth(dev, ctypes.byref(v1)) == 0 else None
+
+    ps = ctypes.c_int(0)
+    pstate = f"P{ps.value}" if lib.nvmlDeviceGetPerformanceState(dev, ctypes.byref(ps)) == 0 and 0 <= ps.value <= 15 else None
+
+    thr = ctypes.c_ulonglong(0)
+    throttles = decode_throttle(thr.value) if lib.nvmlDeviceGetCurrentClocksThrottleReasons(dev, ctypes.byref(thr)) == 0 else []
+
+    pmap = {}
+    for p in get_procs(dev, "nvmlDeviceGetComputeRunningProcesses", "compute"):
+        pmap[p["pid"]] = p
+    for p in get_procs(dev, "nvmlDeviceGetGraphicsRunningProcesses", "graphics"):
+        if p["pid"] in pmap:
+            pmap[p["pid"]]["used_vram_mb"] = max(pmap[p["pid"]]["used_vram_mb"], p["used_vram_mb"])
+        elif p["used_vram_mb"] > 0:
+            pmap[p["pid"]] = p
+    procs = sorted(pmap.values(), key=lambda x: -x["used_vram_mb"])
+
+    gpus.append({
+        "index": idx, "name": name, "uuid": uuid, "driver_version": drv,
+        "pci_bus_id": pci_bus, "pcie_gen": pgen, "pcie_width": pwid,
+        "util_pct": g_u, "mem_util_pct": m_u, "encoder_util_pct": enc, "decoder_util_pct": dec,
+        "vram_used_mb": v_used, "vram_total_mb": v_tot, "temp_c": temp,
+        "power_w": pwr, "power_limit_w": plim, "fan_pct": fan,
+        "clock_mhz": clk, "max_clock_mhz": maxclk, "mem_clock_mhz": mclk,
+        "pstate": pstate, "throttle_reasons": throttles, "processes": procs,
+    })
+
+lib.nvmlShutdown()
+print(json.dumps(gpus))
+PY
+fi
+echo "===END==="
+"#;
+
+#[derive(Default)]
+struct PerHostState {
+    disk_io: Option<DiskIoCollector>,
+    net_prev: HashMap<String, (u64, u64, Instant)>,
+    failures: u32,
+    next_try: Option<Instant>,
+}
+
+pub struct SshTarget {
+    pub destination: String,
+    pub port: Option<u16>,
+}
+
+pub fn parse_ssh_target(raw: &str) -> Result<SshTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("SSH address cannot be empty"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '$' | '`' | '\n' | '\r'))
+    {
+        return Err(anyhow!("SSH address contains disallowed characters"));
+    }
+
+    let (user_prefix, host_port) = match trimmed.rsplit_once('@') {
+        Some((u, hp)) if !u.is_empty() && !hp.is_empty() => (Some(u), hp),
+        Some(_) => return Err(anyhow!("Invalid user@host format")),
+        None => (None, trimmed),
+    };
+
+    let (host, port) = if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if !h.is_empty() && !p_str.is_empty() && p_str.chars().all(|c| c.is_ascii_digit()) {
+            let p: u16 = p_str.parse().map_err(|_| anyhow!("Invalid SSH port"))?;
+            (h, Some(p))
+        } else {
+            (host_port, None)
+        }
+    } else {
+        (host_port, None)
+    };
+
+    let destination = match user_prefix {
+        Some(u) => format!("{u}@{host}"),
+        None => host.to_string(),
+    };
+    Ok(SshTarget { destination, port })
+}
+
+fn build_ssh_command(address: &str, ssh_key_path: Option<&str>) -> Result<Command> {
+    let target = parse_ssh_target(address)?;
+    let mut cmd = Command::new("ssh");
+    // Suppress black console window flashes when running inside a Windows GUI app (Lumen.exe)
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.arg("-o").arg("BatchMode=yes");
+    cmd.arg("-o").arg("ConnectTimeout=6");
+    cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+    cmd.arg("-o").arg("ServerAliveInterval=15");
+    #[cfg(unix)]
+    {
+        cmd.arg("-o").arg("ControlMaster=auto");
+        cmd.arg("-o").arg("ControlPersist=120s");
+        cmd.arg("-o").arg("ControlPath=/tmp/lumen-ssh-%C");
+    }
+    if let Some(port) = target.port {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    if let Some(key) = ssh_key_path.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("-i").arg(key);
+    }
+    cmd.arg(&target.destination);
+    Ok(cmd)
+}
+
+async fn run_ssh_script(
+    address: &str,
+    ssh_key_path: Option<&str>,
+    remote_cmd: &str,
+    stdin_script: &str,
+    timeout_s: u64,
+) -> Result<(String, u32)> {
+    let start = Instant::now();
+    let mut cmd = build_ssh_command(address, ssh_key_path)?;
+    cmd.arg(remote_cmd);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to invoke ssh: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let lf_script = stdin_script.replace("\r\n", "\n");
+        let _ = stdin.write_all(lf_script.as_bytes()).await;
+        drop(stdin);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("SSH timed out after {timeout_s}s"))??;
+
+    let elapsed_ms = start.elapsed().as_millis() as u32;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(anyhow!(if err.is_empty() {
+            format!("SSH exited with status {}", output.status)
+        } else {
+            err
+        }));
+    }
+    Ok((String::from_utf8_lossy(&output.stdout).to_string(), elapsed_ms))
+}
+
+pub async fn test_ssh_connection(address: &str, ssh_key_path: Option<&str>) -> HostTestResult {
+    test_ssh_connection_timeout(address, ssh_key_path, 8).await
+}
+
+pub async fn test_ssh_connection_timeout(
+    address: &str,
+    ssh_key_path: Option<&str>,
+    timeout_s: u64,
+) -> HostTestResult {
+    match run_ssh_script(address, ssh_key_path, "sh -s", DETECT_SCRIPT, timeout_s).await {
+        Ok((out, latency_ms)) => {
+            let mut kv = HashMap::new();
+            for line in out.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    kv.insert(k.trim(), v.trim().to_string());
+                }
+            }
+            let os_id = kv.get("OS_ID").cloned().unwrap_or_default().to_ascii_lowercase();
+            let os_like = kv.get("OS_LIKE").cloned().unwrap_or_default().to_ascii_lowercase();
+            let has_ubus = kv.get("HAS_UBUS").map(|s| s == "1").unwrap_or(false);
+            let os_family = if os_id.contains("openwrt")
+                || os_id.contains("immortalwrt")
+                || os_like.contains("openwrt")
+                || has_ubus
+            {
+                "openwrt".to_string()
+            } else {
+                "linux".to_string()
+            };
+
+            let os_name = kv
+                .get("OS_PRETTY")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| os_family.clone());
+            let hostname = kv.get("HOST").cloned().filter(|s| !s.is_empty());
+            let has_docker = kv.get("HAS_DOCKER").map(|s| s == "1").unwrap_or(false);
+            let has_gpu = kv.get("HAS_GPU").map(|s| s == "1").unwrap_or(false);
+            let arch = kv.get("ARCH").cloned().unwrap_or_default();
+
+            HostTestResult {
+                ok: true,
+                latency_ms,
+                os_name: Some(os_name.clone()),
+                os_family: Some(os_family.clone()),
+                hostname,
+                has_docker,
+                has_gpu,
+                detail: Some(format!("{os_name} ({arch}) · {os_family}")),
+                error: None,
+            }
+        }
+        Err(err) => HostTestResult {
+            ok: false,
+            latency_ms: 0,
+            os_name: None,
+            os_family: None,
+            hostname: None,
+            has_docker: false,
+            has_gpu: false,
+            detail: None,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+/// Execute `docker start/stop/restart` on a remote SSH host safely (strict ID validation).
+pub async fn remote_docker_action(
+    address: &str,
+    ssh_key: Option<&str>,
+    container_id: &str,
+    action: &str,
+) -> Result<()> {
+    validate_container_id(container_id)?;
+    if !matches!(action, "start" | "stop" | "restart") {
+        return Err(anyhow!("Unsupported container action: {action}"));
+    }
+    let script = format!("docker {action} '{container_id}'\n");
+    run_ssh_script(address, ssh_key, "sh -s", &script, 30).await?;
+    Ok(())
+}
+
+/// Fetch tailed Docker logs from a remote SSH host.
+pub async fn remote_docker_logs_tail(
+    address: &str,
+    ssh_key: Option<&str>,
+    container_id: &str,
+    tail: usize,
+) -> Result<Vec<String>> {
+    validate_container_id(container_id)?;
+    let script = format!(
+        "docker logs --timestamps --tail {} '{}' 2>&1\n",
+        tail.min(2000),
+        container_id
+    );
+    let (out, _) = run_ssh_script(address, ssh_key, "sh -s", &script, 15).await?;
+    Ok(out.lines().map(String::from).collect())
+}
+
+/// Stream live Docker logs from a remote SSH host (`docker logs -f`).
+pub fn remote_docker_logs_stream(
+    address: &str,
+    ssh_key: Option<&str>,
+    container_id: &str,
+    tail: usize,
+) -> Result<Pin<Box<dyn Stream<Item = String> + Send>>> {
+    validate_container_id(container_id)?;
+    let mut cmd = build_ssh_command(address, ssh_key)?;
+    cmd.arg(format!(
+        "docker logs -f --timestamps --tail {} '{}' 2>&1",
+        tail.min(500),
+        container_id
+    ));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to spawn ssh log stream: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("Missing stdout pipe"))?;
+    let reader = BufReader::new(stdout).lines();
+
+    let stream = futures_util::stream::unfold((reader, child), |(mut r, c)| async move {
+        match r.next_line().await {
+            Ok(Some(line)) => Some((line, (r, c))),
+            _ => None,
+        }
+    });
+    Ok(Box::pin(stream))
+}
+
+/// On-demand cached directory usage scan over SSH (`du -x -B1 --max-depth=1`, never crosses mount boundaries).
+pub async fn remote_disk_scan(
+    host_id: &str,
+    address: &str,
+    ssh_key: Option<&str>,
+    target_path: &str,
+) -> Result<DiskScanResult> {
+    let clean = target_path.trim();
+    if !clean.starts_with('/') || clean.contains('\'') || clean.contains('\n') || clean.contains('\0')
+    {
+        return Err(anyhow!("Invalid remote scan path"));
+    }
+    // Uses POSIX-safe du; falls back from GNU `-B1 -d 1` to BusyBox `-k -d 1`
+    let script = format!(
+        r#"
+p='{clean}'
+[ -d "$p" ] || {{ echo "not a directory" >&2; exit 1; }}
+if du -x -B1 --max-depth=1 "$p" >/dev/null 2>&1; then
+  du -x -B1 --max-depth=1 "$p" 2>/dev/null | while IFS="$(printf '\t')" read -r sz path; do
+    [ "$path" = "$p" ] && continue
+    t="f"; [ -d "$path" ] && t="d"
+    printf '%s\t%s\t%s\n' "$sz" "$t" "$path"
+  done
+else
+  du -x -k -d 1 "$p" 2>/dev/null | while IFS="$(printf '\t')" read -r sz path; do
+    [ "$path" = "$p" ] && continue
+    t="f"; [ -d "$path" ] && t="d"
+    printf '%s\t%s\t%s\n' "$((sz * 1024))" "$t" "$path"
+  done
+fi
+"#
+    );
+    let (out, _) = run_ssh_script(address, ssh_key, "sh -s", &script, 30).await?;
+    let mut entries = Vec::new();
+    for line in out.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(sz_s) = parts.next() else { continue };
+        let Some(kind) = parts.next() else { continue };
+        let Some(path) = parts.next() else { continue };
+        let Ok(size_bytes) = sz_s.trim().parse::<u64>() else { continue };
+        let name = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(path)
+            .to_string();
+        entries.push(DiskScanEntry {
+            path: path.to_string(),
+            name,
+            size_bytes,
+            pct_of_parent: 0.0,
+            is_dir: kind == "d",
+        });
+    }
+    entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    for e in &mut entries {
+        e.pct_of_parent = if total_bytes > 0 {
+            (((e.size_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0) as f32
+        } else {
+            0.0
+        };
+    }
+    entries.truncate(30);
+
+    Ok(DiskScanResult {
+        host_id: host_id.to_string(),
+        path: clean.to_string(),
+        total_bytes,
+        scanned_at_ms: Utc::now().timestamp_millis(),
+        cached: false,
+        entries,
+    })
+}
+
+fn validate_container_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(anyhow!("Invalid container identifier"));
+    }
+    Ok(())
+}
+
+/// Background poller loop for all SSH-managed hosts.
+pub async fn run_ssh_poller(
+    state: Arc<AppState>,
+    period: Duration,
+    cancel: CancellationToken,
+) {
+    let host_states: Arc<Mutex<HashMap<String, PerHostState>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = ticker.tick() => {
+                let ssh_hosts: Vec<HostRecord> = state
+                    .storage
+                    .list_hosts()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|h| h.mode == HostMode::Ssh && h.address.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
+                    .collect();
+
+                if ssh_hosts.is_empty() {
+                    continue;
+                }
+
+                let mut handles = Vec::with_capacity(ssh_hosts.len());
+                for host in ssh_hosts {
+                    let st = state.clone();
+                    let hs = host_states.clone();
+                    handles.push(tokio::spawn(async move {
+                        poll_one_ssh_host(st, hs, host).await;
+                    }));
+                }
+                for h in handles {
+                    let _ = h.await;
+                }
+            }
+        }
+    }
+}
+
+async fn poll_one_ssh_host(
+    state: Arc<AppState>,
+    host_states: Arc<Mutex<HashMap<String, PerHostState>>>,
+    host: HostRecord,
+) {
+    let now = Instant::now();
+    {
+        let map = host_states.lock().expect("ssh state lock");
+        if let Some(st) = map.get(&host.id) {
+            if let Some(next_try) = st.next_try {
+                if now < next_try {
+                    return;
+                }
+            }
+        }
+    }
+
+    let Some(address) = host.address.as_deref() else {
+        return;
+    };
+    let family = host
+        .os_family
+        .as_deref()
+        .unwrap_or("linux")
+        .to_ascii_lowercase();
+
+    let res = if family == "openwrt" {
+        poll_openwrt(&host, address, host.ssh_key_path.as_deref(), &host_states).await
+    } else {
+        poll_linux(&host, address, host.ssh_key_path.as_deref(), &host_states).await
+    };
+
+    match res {
+        Ok(snap) => {
+            {
+                let mut map = host_states.lock().expect("ssh state lock");
+                let st = map.entry(host.id.clone()).or_default();
+                if st.failures > 0 {
+                    info!(host = %host.id, "SSH host recovered");
+                }
+                st.failures = 0;
+                st.next_try = None;
+            }
+            let pending = PendingSample {
+                host_id: snap.host_id.clone(),
+                point: snap.to_metric_point(),
+                disk_points: snap.to_disk_io_points(),
+                gpu_points: snap.to_gpu_points(),
+                gpu_proc_points: snap.to_gpu_proc_points(),
+            };
+            let _ = state.write_tx.try_send(pending);
+
+            let rules = state.storage.list_alert_rules().unwrap_or_default();
+            for ev in state.alerts.evaluate(&snap, &rules, &state.storage) {
+                let _ = state.events.send(StreamEvent::Alert(ev));
+            }
+
+            state.ring.push_snapshot(snap.clone(), HostMode::Ssh);
+            let _ = state.events.send(StreamEvent::Snapshot(snap));
+            let _ = state.events.send(StreamEvent::Fleet(
+                state.ring.fleet_summaries(Utc::now().timestamp_millis()),
+            ));
+        }
+        Err(err) => {
+            let failures = {
+                let mut map = host_states.lock().expect("ssh state lock");
+                let st = map.entry(host.id.clone()).or_default();
+                st.failures = st.failures.saturating_add(1);
+                let delay = Duration::from_secs((10_u64 << st.failures.min(4)).min(120));
+                st.next_try = Some(Instant::now() + delay);
+                st.failures
+            };
+            if failures == 1 {
+                warn!(host = %host.id, %err, "SSH host poll failed (backing off)");
+            } else {
+                debug!(host = %host.id, failures, %err, "SSH host still unreachable");
+            }
+        }
+    }
+}
+
+async fn poll_openwrt(
+    host: &HostRecord,
+    address: &str,
+    ssh_key: Option<&str>,
+    host_states: &Arc<Mutex<HashMap<String, PerHostState>>>,
+) -> Result<HostSnapshot> {
+    let (out, _) = run_ssh_script(address, ssh_key, "sh -s", OPENWRT_PROBE_SCRIPT, 12).await?;
+    let raw: Value = serde_json::from_str(out.trim())?;
+    let board: Value = serde_json::from_str(raw["board"].as_str().unwrap_or("{}"))?;
+    let info: Value = serde_json::from_str(raw["info"].as_str().unwrap_or("{}"))?;
+
+    let hostname = board["hostname"]
+        .as_str()
+        .unwrap_or(&host.name)
+        .to_string();
+    let release = &board["release"];
+    let os_name = release["description"]
+        .as_str()
+        .or_else(|| release["distribution"].as_str())
+        .unwrap_or("OpenWrt")
+        .to_string();
+    let arch = raw["arch"].as_str().unwrap_or("unknown").to_string();
+    let kernel = board["kernel"]
+        .as_str()
+        .or_else(|| raw["kernel"].as_str())
+        .map(String::from);
+    let machine_model = board["model"].as_str().map(String::from);
+    let cores = raw["cores"].as_u64().unwrap_or(1).max(1) as u32;
+    let uptime_s = info["uptime"].as_u64().unwrap_or(0);
+
+    let (cpu_pct, per_core) = parse_cpu_stat_block(
+        raw["cpu_start"].as_str().unwrap_or(""),
+        raw["cpu_end"].as_str().unwrap_or(""),
+    );
+
+    let loads: Vec<f32> = info["load"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_f64()
+                        .map(|x| ((x / 65536.0) * 100.0).round() as f32 / 100.0)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let temp_c = raw["temperature"]
+        .as_str()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|v| if v >= 1000.0 { v / 1000.0 } else { v })
+        .filter(|&v| v > 0.0 && v < 180.0)
+        .map(|v| (v * 10.0).round() / 10.0);
+
+    let mem = &info["memory"];
+    let total_bytes = mem["total"].as_u64().unwrap_or(0);
+    let cached_bytes = mem["cached"].as_u64().unwrap_or(0);
+    let buffers_bytes = mem["buffered"].as_u64().unwrap_or(0);
+    let available_bytes = mem["available"]
+        .as_u64()
+        .unwrap_or_else(|| mem["free"].as_u64().unwrap_or(0) + cached_bytes + buffers_bytes);
+    let used_bytes = total_bytes.saturating_sub(available_bytes);
+    let used_pct = if total_bytes > 0 {
+        (((used_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0) as f32
+    } else {
+        0.0
+    };
+
+    let mut disks = parse_df_ptk_lines(raw["disks"].as_str().unwrap_or(""));
+    for d in &mut disks {
+        if d.mount == "/" || d.mount == "/overlay" {
+            d.is_virtual = false;
+        }
+    }
+    let real_mounts: Vec<MountUsage> = disks.iter().filter(|d| !d.is_virtual).cloned().collect();
+    let physical_disks = if real_mounts.is_empty() {
+        Vec::new()
+    } else {
+        let total_sz = real_mounts.iter().map(|m| m.total_bytes).max().unwrap_or(0);
+        vec![PhysicalDisk {
+            name: "flash".into(),
+            model: Some("Router Flash / Overlay".into()),
+            transport: Some("mtd".into()),
+            rotational: Some(false),
+            size_bytes: total_sz,
+            temp_c: None,
+            serial: None,
+            mounts: real_mounts,
+        }]
+    };
+    let network = parse_openwrt_network(
+        &host.id,
+        raw["devices"].as_str().unwrap_or("{}"),
+        raw["interfaces"].as_str().unwrap_or("{}"),
+        host_states,
+    );
+
+    Ok(HostSnapshot {
+        host_id: host.id.clone(),
+        hostname,
+        os_name,
+        os_family: "openwrt".into(),
+        arch,
+        kernel,
+        machine_model,
+        uptime_s,
+        at_ms: Utc::now().timestamp_millis(),
+        cpu: CpuSnapshot {
+            usage_pct: cpu_pct,
+            cores,
+            physical_cores: None,
+            model: board["system"]
+                .as_str()
+                .or_else(|| board["model"].as_str())
+                .unwrap_or("OpenWrt Router")
+                .to_string(),
+            freq_mhz: None,
+            per_core,
+            load1: loads.first().copied(),
+            load5: loads.get(1).copied(),
+            load15: loads.get(2).copied(),
+            temp_c,
+        },
+        memory: MemorySnapshot {
+            total_bytes,
+            used_bytes,
+            available_bytes,
+            cached_bytes,
+            buffers_bytes,
+            used_pct,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+        },
+        processes: Vec::new(),
+        disks,
+        physical_disks,
+        disk_io: DiskIoSnapshot::default(),
+        network,
+        gpus: Vec::new(),
+        docker: DockerSnapshot::default(),
+        ai_servers: Vec::new(),
+    })
+}
+
+async fn poll_linux(
+    host: &HostRecord,
+    address: &str,
+    ssh_key: Option<&str>,
+    host_states: &Arc<Mutex<HashMap<String, PerHostState>>>,
+) -> Result<HostSnapshot> {
+    let (out, _) = run_ssh_script(address, ssh_key, "sh -s", LINUX_PROBE_SCRIPT, 16).await?;
+    let sections = split_sections(&out);
+
+    let meta: Vec<&str> = sections
+        .get("META")
+        .map(|s| s.lines().collect())
+        .unwrap_or_default();
+    let hostname = meta
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&host.name)
+        .to_string();
+    let arch = meta.get(1).map(|s| s.trim()).unwrap_or("x86_64").to_string();
+    let kernel = meta
+        .get(2)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let os_name = meta.get(3).map(|s| s.trim()).unwrap_or("Linux").to_string();
+    let os_family = meta.get(4).map(|s| s.trim()).unwrap_or("linux").to_string();
+    let uptime_s = meta.get(5).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let cores = meta.get(6).and_then(|s| s.trim().parse().ok()).unwrap_or(1);
+    let cpu_model = meta
+        .get(7)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Linux CPU")
+        .to_string();
+    let loads: Vec<f32> = meta
+        .get(8)
+        .map(|s| {
+            s.split_whitespace()
+                .take(3)
+                .filter_map(|p| p.parse::<f32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let machine_model = meta
+        .get(9)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("To be filled by O.E.M."))
+        .map(String::from);
+    let freq_mhz = meta.get(10).and_then(|s| s.trim().parse::<u32>().ok()).filter(|&v| v > 0);
+    let physical_cores = meta
+        .get(11)
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0);
+
+    let (cpu_pct, per_core) = parse_cpu_stat_block(
+        sections.get("CPU_START").map(|s| s.as_str()).unwrap_or(""),
+        sections.get("CPU_END").map(|s| s.as_str()).unwrap_or(""),
+    );
+
+    let temp_c = sections
+        .get("TEMP")
+        .and_then(|s| s.lines().next())
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|v| if v >= 1000.0 { v / 1000.0 } else { v })
+        .filter(|&v| v > 0.0 && v < 150.0)
+        .map(|v| (v * 10.0).round() / 10.0);
+
+    // Memory breakdown
+    let mut mem_kb = HashMap::new();
+    if let Some(mem_txt) = sections.get("MEM") {
+        for line in mem_txt.lines() {
+            if let Some((k, rest)) = line.split_once(':') {
+                if let Some(val) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    mem_kb.insert(k.trim(), val);
+                }
+            }
+        }
+    }
+    let total_bytes = mem_kb.get("MemTotal").copied().unwrap_or(0) * 1024;
+    let buffers_bytes = mem_kb.get("Buffers").copied().unwrap_or(0) * 1024;
+    let cached_bytes = (mem_kb.get("Cached").copied().unwrap_or(0)
+        + mem_kb.get("SReclaimable").copied().unwrap_or(0))
+        * 1024;
+    let available_bytes = mem_kb.get("MemAvailable").copied().map(|v| v * 1024).unwrap_or_else(|| {
+        mem_kb.get("MemFree").copied().unwrap_or(0) * 1024 + buffers_bytes + cached_bytes
+    });
+    let used_bytes = total_bytes.saturating_sub(available_bytes);
+    let used_pct = if total_bytes > 0 {
+        (((used_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0) as f32
+    } else {
+        0.0
+    };
+    let swap_total_bytes = mem_kb.get("SwapTotal").copied().unwrap_or(0) * 1024;
+    let swap_free_bytes = mem_kb.get("SwapFree").copied().unwrap_or(0) * 1024;
+
+    // htop processes
+    let processes = parse_ps_lines(sections.get("PROCS").map(|s| s.as_str()).unwrap_or(""), cores);
+
+    // Mounts + lsblk physical disk grouping
+    let mut disks = parse_df_ptk_lines(sections.get("DF").map(|s| s.as_str()).unwrap_or(""));
+    let physical_disks = parse_lsblk_and_attach_mounts(
+        sections.get("LSBLK").map(|s| s.as_str()).unwrap_or(""),
+        &mut disks,
+    );
+
+    // Per-host isolated Disk I/O
+    let disk_io = if let Some(ds) = sections.get("DISKSTATS") {
+        let mut map = host_states.lock().expect("ssh state lock");
+        let st = map.entry(host.id.clone()).or_default();
+        let dio = st.disk_io.get_or_insert_with(|| DiskIoCollector::new(None));
+        dio.collect_from_str(ds, Instant::now())
+    } else {
+        DiskIoSnapshot::default()
+    };
+
+    // Full network details + listening ports
+    let network = parse_linux_network(&host.id, &sections, host_states);
+
+    // Rich Docker containers
+    let docker = parse_docker_section(sections.get("DOCKER").map(|s| s.as_str()).unwrap_or(""));
+
+    // Direct NVML GPU JSON + map container short IDs to actual container names!
+    let cid_to_name: HashMap<String, String> = docker
+        .items
+        .iter()
+        .map(|c| (c.short_id.clone(), c.name.clone()))
+        .collect();
+    let mut gpus: Vec<GpuDevice> = sections
+        .get("GPU_NVML")
+        .and_then(|s| serde_json::from_str::<Vec<GpuDevice>>(s.trim()).ok())
+        .unwrap_or_default();
+    for g in &mut gpus {
+        for p in &mut g.processes {
+            if let Some(cid) = &p.container {
+                if let Some(cname) = cid_to_name.get(cid) {
+                    p.container = Some(cname.clone());
+                }
+            }
+        }
+    }
+
+    Ok(HostSnapshot {
+        host_id: host.id.clone(),
+        hostname,
+        os_name,
+        os_family,
+        arch,
+        kernel,
+        machine_model,
+        uptime_s,
+        at_ms: Utc::now().timestamp_millis(),
+        cpu: CpuSnapshot {
+            usage_pct: cpu_pct,
+            cores,
+            physical_cores,
+            model: cpu_model,
+            freq_mhz,
+            per_core,
+            load1: loads.first().copied(),
+            load5: loads.get(1).copied(),
+            load15: loads.get(2).copied(),
+            temp_c,
+        },
+        memory: MemorySnapshot {
+            total_bytes,
+            used_bytes,
+            available_bytes,
+            cached_bytes,
+            buffers_bytes,
+            used_pct,
+            swap_total_bytes,
+            swap_used_bytes: swap_total_bytes.saturating_sub(swap_free_bytes),
+        },
+        processes,
+        disks,
+        physical_disks,
+        disk_io,
+        network,
+        gpus,
+        docker,
+        ai_servers: Vec::new(),
+    })
+}
+
+fn split_sections(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut current: Option<String> = None;
+    let mut buf = String::new();
+    for line in text.lines() {
+        if let Some(tag) = line.strip_prefix("===").and_then(|s| s.strip_suffix("===")) {
+            if let Some(prev) = current.take() {
+                out.insert(prev, buf.trim().to_string());
+                buf.clear();
+            }
+            if tag != "END" {
+                current = Some(tag.to_string());
+            }
+        } else if current.is_some() {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    if let Some(prev) = current {
+        out.insert(prev, buf.trim().to_string());
+    }
+    out
+}
+
+fn parse_cpu_stat_block(start: &str, end: &str) -> (f32, Vec<f32>) {
+    let parse_map = |txt: &str| -> HashMap<String, Vec<u64>> {
+        let mut m = HashMap::new();
+        for line in txt.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(lbl) = parts.next() else { continue };
+            if !lbl.starts_with("cpu") {
+                continue;
+            }
+            let nums: Vec<u64> = parts.take(8).filter_map(|p| p.parse().ok()).collect();
+            if nums.len() >= 4 {
+                m.insert(lbl.to_string(), nums);
+            }
+        }
+        m
+    };
+    let a = parse_map(start);
+    let b = parse_map(end);
+    let calc = |x: &[u64], y: &[u64]| -> f32 {
+        let ta: u64 = x.iter().sum();
+        let tb: u64 = y.iter().sum();
+        let dt = tb.saturating_sub(ta);
+        if dt == 0 {
+            return 0.0;
+        }
+        let ia = x[3] + x.get(4).copied().unwrap_or(0);
+        let ib = y[3] + y.get(4).copied().unwrap_or(0);
+        let di = ib.saturating_sub(ia);
+        let pct = (dt.saturating_sub(di) as f64 / dt as f64 * 100.0).clamp(0.0, 100.0);
+        ((pct * 10.0).round() / 10.0) as f32
+    };
+
+    let global = match (a.get("cpu"), b.get("cpu")) {
+        (Some(x), Some(y)) => calc(x, y),
+        _ => 0.0,
+    };
+
+    let mut core_pairs: Vec<(u32, f32)> = Vec::new();
+    for (k, y) in &b {
+        if let Some(idx_s) = k.strip_prefix("cpu") {
+            if let Ok(idx) = idx_s.parse::<u32>() {
+                if let Some(x) = a.get(k) {
+                    core_pairs.push((idx, calc(x, y)));
+                }
+            }
+        }
+    }
+    core_pairs.sort_by_key(|(idx, _)| *idx);
+    let per_core = core_pairs.into_iter().map(|(_, v)| v).collect();
+    (global, per_core)
+}
+
+fn parse_ps_lines(text: &str, cores: u32) -> Vec<ProcessItem> {
+    let mut by_pid: HashMap<u32, ProcessItem> = HashMap::new();
+    let div = cores.max(1) as f32;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("---") {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.splitn(8, char::is_whitespace).collect();
+        // Because splitn with whitespace splits on single spaces, parse tokens robustly:
+        let mut iter = trimmed.split_whitespace();
+        let Some(pid_s) = iter.next() else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        let Some(user) = iter.next() else { continue };
+        let Ok(pcpu) = iter.next().unwrap_or("0").parse::<f32>() else { continue };
+        let Ok(pmem) = iter.next().unwrap_or("0").parse::<f32>() else { continue };
+        let Ok(rss_kb) = iter.next().unwrap_or("0").parse::<u64>() else { continue };
+        let state = iter.next().unwrap_or("").to_string();
+        let name = iter.next().unwrap_or("").to_string();
+        let cmd: String = iter.collect::<Vec<_>>().join(" ").chars().take(160).collect();
+        let _ = parts;
+
+        by_pid.entry(pid).or_insert(ProcessItem {
+            pid,
+            user: user.to_string(),
+            cmd: if cmd.is_empty() { name.clone() } else { cmd },
+            name,
+            cpu_pct: ((pcpu / div) * 10.0).round() / 10.0,
+            mem_pct: (pmem * 10.0).round() / 10.0,
+            rss_bytes: rss_kb * 1024,
+            state,
+            disk_read_b_s: None,
+            disk_write_b_s: None,
+        });
+    }
+    let mut out: Vec<ProcessItem> = by_pid.into_values().collect();
+    out.sort_by(|a, b| {
+        (b.cpu_pct * 3.0 + b.mem_pct * 2.0)
+            .partial_cmp(&(a.cpu_pct * 3.0 + a.mem_pct * 2.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out.truncate(40);
+    out
+}
+
+fn parse_df_ptk_lines(text: &str) -> Vec<MountUsage> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in text.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() < 7 || p[0] == "Filesystem" {
+            continue;
+        }
+        let device = p[0];
+        let fs_type = p[1];
+        let Ok(tot_kb) = p[2].parse::<u64>() else { continue };
+        let Ok(used_kb) = p[3].parse::<u64>() else { continue };
+        let mount = p[6];
+        if tot_kb == 0 || !seen.insert(mount.to_string()) {
+            continue;
+        }
+        let total_bytes = tot_kb * 1024;
+        let used_bytes = used_kb * 1024;
+        let used_pct = (((used_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0) as f32;
+        let is_virt = is_virtual_mount(mount, device, fs_type);
+        out.push(MountUsage {
+            mount: mount.to_string(),
+            device: device.to_string(),
+            fs_type: fs_type.to_string(),
+            total_bytes,
+            used_bytes,
+            used_pct,
+            is_virtual: is_virt,
+            parent_disk: None,
+        });
+    }
+    out.sort_by(|a, b| a.is_virtual.cmp(&b.is_virtual).then_with(|| a.mount.cmp(&b.mount)));
+    out
+}
+
+fn parse_lsblk_and_attach_mounts(text: &str, mounts: &mut [MountUsage]) -> Vec<PhysicalDisk> {
+    let mut disks: HashMap<String, PhysicalDisk> = HashMap::new();
+    let mut dev_to_disk: HashMap<String, String> = HashMap::new();
+    let mut mp_to_disk: HashMap<String, String> = HashMap::new();
+
+    for line in text.lines() {
+        let kv = parse_lsblk_pairs(line);
+        let Some(name) = kv.get("NAME").cloned() else { continue };
+        let typ = kv.get("TYPE").map(|s| s.as_str()).unwrap_or("");
+        let pkname = kv.get("PKNAME").cloned().unwrap_or_default();
+        let mp = kv.get("MOUNTPOINT").cloned().unwrap_or_default();
+
+        if typ == "disk" || typ.starts_with("raid") {
+            let size_bytes = kv.get("SIZE").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let model = kv.get("MODEL").cloned().filter(|s| !s.is_empty());
+            let transport = kv
+                .get("TRAN")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .or_else(|| typ.starts_with("raid").then(|| "raid".into()));
+            let rotational = kv.get("ROTA").and_then(|s| match s.as_str() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
+            let serial = kv.get("SERIAL").cloned().filter(|s| !s.is_empty());
+            disks.entry(name.clone()).or_insert(PhysicalDisk {
+                name: name.clone(),
+                model,
+                transport,
+                rotational,
+                size_bytes,
+                temp_c: None,
+                serial,
+                mounts: Vec::new(),
+            });
+            dev_to_disk.insert(format!("/dev/{name}"), name.clone());
+            if !mp.is_empty() {
+                mp_to_disk.insert(mp, name.clone());
+            }
+        } else {
+            let root_disk = if !pkname.is_empty() {
+                dev_to_disk
+                    .get(&format!("/dev/{pkname}"))
+                    .cloned()
+                    .unwrap_or(pkname)
+            } else {
+                name.clone()
+            };
+            dev_to_disk.insert(format!("/dev/{name}"), root_disk.clone());
+            if !mp.is_empty() {
+                mp_to_disk.insert(mp, root_disk);
+            }
+        }
+    }
+
+    for m in mounts.iter_mut() {
+        if m.is_virtual {
+            continue;
+        }
+        let parent = mp_to_disk
+            .get(&m.mount)
+            .or_else(|| dev_to_disk.get(&m.device))
+            .cloned();
+        if let Some(p) = parent {
+            m.parent_disk = Some(p.clone());
+            if let Some(disk) = disks.get_mut(&p) {
+                if !disk.mounts.iter().any(|x| x.mount == m.mount) {
+                    disk.mounts.push(m.clone());
+                }
+            }
+        }
+    }
+
+    // Group any unmatched real mounts (e.g. FUSE/NTFS/NFS/RAID) under synthetic disk entry
+    for m in mounts.iter() {
+        if m.is_virtual || m.parent_disk.is_some() {
+            continue;
+        }
+        let key = m.device.trim_start_matches("/dev/").to_string();
+        let entry = disks.entry(key.clone()).or_insert(PhysicalDisk {
+            name: key,
+            model: (!m.fs_type.is_empty()).then(|| m.fs_type.clone()),
+            transport: None,
+            rotational: None,
+            size_bytes: m.total_bytes,
+            temp_c: None,
+            serial: None,
+            mounts: Vec::new(),
+        });
+        entry.mounts.push(m.clone());
+    }
+
+    let mut out: Vec<PhysicalDisk> = disks
+        .into_values()
+        .filter(|d| !d.mounts.is_empty() || d.size_bytes > 0)
+        .collect();
+    out.sort_by(|a, b| b.mounts.len().cmp(&a.mounts.len()).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+fn parse_lsblk_pairs(line: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = &line[k_start..i];
+        i += 1; // skip '='
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let val = line[v_start..i].trim().to_string();
+            map.insert(key.to_string(), val);
+            if i < bytes.len() {
+                i += 1;
+            }
+        }
+    }
+    map
+}
+
+fn parse_linux_network(
+    host_id: &str,
+    sections: &HashMap<String, String>,
+    host_states: &Arc<Mutex<HashMap<String, PerHostState>>>,
+) -> NetworkSnapshot {
+    let mut ipv4_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ipv6_map: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(ip_txt) = sections.get("NET_IP") {
+        for line in ip_txt.lines() {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() < 4 {
+                continue;
+            }
+            let iface = p[1].to_string();
+            let fam = p[2];
+            let addr = p[3].to_string();
+            if fam == "inet" {
+                ipv4_map.entry(iface).or_default().push(addr);
+            } else if fam == "inet6" && !addr.starts_with("fe80:") {
+                ipv6_map.entry(iface).or_default().push(addr);
+            }
+        }
+    }
+
+    let mut mac_map: HashMap<String, String> = HashMap::new();
+    let mut mtu_map: HashMap<String, u32> = HashMap::new();
+    let mut state_map: HashMap<String, String> = HashMap::new();
+    if let Some(link_txt) = sections.get("NET_LINK") {
+        for line in link_txt.lines() {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() < 3 {
+                continue;
+            }
+            let iface = p[1].trim_end_matches(':').split('@').next().unwrap_or("").to_string();
+            for win in p.windows(2) {
+                match win[0] {
+                    "mtu" => {
+                        if let Ok(m) = win[1].parse::<u32>() {
+                            mtu_map.insert(iface.clone(), m);
+                        }
+                    }
+                    "state" => {
+                        state_map.insert(iface.clone(), win[1].to_ascii_lowercase());
+                    }
+                    "link/ether" => {
+                        mac_map.insert(iface.clone(), win[1].to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut speed_map: HashMap<String, u32> = HashMap::new();
+    if let Some(sp_txt) = sections.get("NET_SPEED") {
+        for line in sp_txt.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if let Ok(sp) = v.trim().parse::<i32>() {
+                    if sp > 0 {
+                        speed_map.insert(k.trim().to_string(), sp as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut gateway = None;
+    let mut default_iface = None;
+    if let Some(rt) = sections.get("NET_ROUTE") {
+        if let Some(line) = rt.lines().next() {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            for w in p.windows(2) {
+                if w[0] == "via" && gateway.is_none() {
+                    gateway = Some(w[1].to_string());
+                } else if w[0] == "dev" && default_iface.is_none() {
+                    default_iface = Some(w[1].to_string());
+                }
+            }
+        }
+    }
+
+    let dns: Vec<String> = sections
+        .get("NET_DNS")
+        .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default();
+
+    let mut raw_counters = Vec::new();
+    if let Some(net_txt) = sections.get("NET") {
+        for line in net_txt.lines() {
+            let Some((iface, rest)) = line.split_once(':') else { continue };
+            let name = iface.trim();
+            if name == "lo" {
+                continue;
+            }
+            let nums: Vec<u64> = rest.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+            if nums.len() >= 9 {
+                raw_counters.push((name.to_string(), nums[0], nums[8]));
+            }
+        }
+    }
+
+    let now = Instant::now();
+    let mut map = host_states.lock().expect("ssh state lock");
+    let st = map.entry(host_id.to_string()).or_default();
+
+    let mut ifaces = Vec::new();
+    let mut rx_total = 0.0_f64;
+    let mut tx_total = 0.0_f64;
+
+    for (name, rx_b, tx_b) in raw_counters {
+        let (rx_rate, tx_rate) = if let Some((old_rx, old_tx, old_at)) =
+            st.net_prev.insert(name.clone(), (rx_b, tx_b, now))
+        {
+            let dt = now.saturating_duration_since(old_at).as_secs_f64();
+            if dt > 0.1 && rx_b >= old_rx && tx_b >= old_tx {
+                (
+                    (rx_b - old_rx) as f64 / 1_048_576.0 / dt,
+                    (tx_b - old_tx) as f64 / 1_048_576.0 / dt,
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let lower = name.to_ascii_lowercase();
+        let is_virt = lower.starts_with("veth") || lower.starts_with("docker") || lower.starts_with("br-");
+        if !is_virt {
+            rx_total += rx_rate;
+            tx_total += tx_rate;
+        }
+        let kind = if lower.starts_with("wl") || lower.contains("wlan") {
+            "wifi"
+        } else if lower.contains("tailscale") || lower.contains("easytier") || lower.starts_with("wg") || lower.starts_with("tun") {
+            "vpn"
+        } else if is_virt {
+            "virtual"
+        } else if lower.starts_with("en") || lower.starts_with("eth") {
+            "ethernet"
+        } else {
+            "other"
+        };
+
+        ifaces.push(NetIface {
+            ipv4: ipv4_map.remove(&name).unwrap_or_default(),
+            ipv6: ipv6_map.remove(&name).unwrap_or_default(),
+            mac: mac_map.remove(&name),
+            mtu: mtu_map.remove(&name),
+            state: state_map.remove(&name).unwrap_or_else(|| "unknown".into()),
+            speed_mbps: speed_map.remove(&name),
+            kind: kind.to_string(),
+            name,
+            rx_mb_s: ((rx_rate * 1000.0).round() / 1000.0) as f32,
+            tx_mb_s: ((tx_rate * 1000.0).round() / 1000.0) as f32,
+            total_rx_bytes: rx_b,
+            total_tx_bytes: tx_b,
+        });
+    }
+
+    ifaces.sort_by(|a, b| {
+        let a_pri = default_iface.as_deref() == Some(a.name.as_str());
+        let b_pri = default_iface.as_deref() == Some(b.name.as_str());
+        let a_up = a.state == "up" && !a.ipv4.is_empty();
+        let b_up = b.state == "up" && !b.ipv4.is_empty();
+        b_pri
+            .cmp(&a_pri)
+            .then_with(|| b_up.cmp(&a_up))
+            .then_with(|| (b.rx_mb_s + b.tx_mb_s).partial_cmp(&(a.rx_mb_s + a.tx_mb_s)).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let primary_iface = default_iface.or_else(|| ifaces.first().map(|i| i.name.clone()));
+    let primary_ip = primary_iface
+        .as_deref()
+        .and_then(|n| ifaces.iter().find(|i| i.name == n))
+        .and_then(|i| i.ipv4.first())
+        .or_else(|| ifaces.iter().find_map(|i| i.ipv4.first()))
+        .map(|s| s.split('/').next().unwrap_or(s).to_string());
+
+    let listening_ports = parse_ss_ports(sections.get("PORTS").map(|s| s.as_str()).unwrap_or(""));
+
+    NetworkSnapshot {
+        rx_mb_s: ((rx_total * 1000.0).round() / 1000.0) as f32,
+        tx_mb_s: ((tx_total * 1000.0).round() / 1000.0) as f32,
+        primary_iface,
+        primary_ip,
+        gateway,
+        dns,
+        ifaces,
+        listening_ports,
+    }
+}
+
+fn parse_ss_ports(text: &str) -> Vec<ListeningPort> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in text.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() < 5 {
+            continue;
+        }
+        let proto = p[0].to_ascii_lowercase();
+        let local = p[4];
+        let Some((addr, port_s)) = local.rsplit_once(':') else { continue };
+        let Ok(port) = port_s.parse::<u16>() else { continue };
+        if !seen.insert((proto.clone(), addr.to_string(), port)) {
+            continue;
+        }
+        let mut process = None;
+        let mut pid = None;
+        if let Some(rest) = p.get(6) {
+            if let Some(q1) = rest.find('"') {
+                if let Some(q2) = rest[q1 + 1..].find('"') {
+                    process = Some(rest[q1 + 1..q1 + 1 + q2].to_string());
+                }
+            }
+            if let Some(pos) = rest.find("pid=") {
+                let digits: String = rest[pos + 4..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                pid = digits.parse().ok();
+            }
+        }
+        out.push(ListeningPort {
+            proto,
+            address: addr.trim_matches(|c| c == '[' || c == ']').to_string(),
+            port,
+            process,
+            pid,
+        });
+    }
+    out.sort_by_key(|p| (p.port, p.proto.clone()));
+    out
+}
+
+fn parse_openwrt_network(
+    host_id: &str,
+    devices_json: &str,
+    ifaces_json: &str,
+    host_states: &Arc<Mutex<HashMap<String, PerHostState>>>,
+) -> NetworkSnapshot {
+    let mut ipv4_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ipv6_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut dns = Vec::new();
+    let mut gateway = None;
+    let mut primary_iface = None;
+
+    if let Ok(v) = serde_json::from_str::<Value>(ifaces_json) {
+        if let Some(list) = v["interface"].as_array() {
+            for iface in list {
+                let Some(dev) = iface["l3_device"].as_str().or_else(|| iface["device"].as_str()) else {
+                    continue;
+                };
+                if !iface["up"].as_bool().unwrap_or(false) {
+                    continue;
+                }
+                if let Some(arr) = iface["ipv4-address"].as_array() {
+                    for a in arr {
+                        if let Some(ip) = a["address"].as_str() {
+                            let m = a["mask"].as_u64().map(|x| format!("/{x}")).unwrap_or_default();
+                            ipv4_map.entry(dev.to_string()).or_default().push(format!("{ip}{m}"));
+                        }
+                    }
+                }
+                if let Some(arr) = iface["ipv6-address"].as_array() {
+                    for a in arr {
+                        if let Some(ip) = a["address"].as_str() {
+                            ipv6_map.entry(dev.to_string()).or_default().push(ip.to_string());
+                        }
+                    }
+                }
+                if let Some(arr) = iface["dns-server"].as_array() {
+                    for s in arr.iter().filter_map(|x| x.as_str()) {
+                        if !dns.contains(&s.to_string()) {
+                            dns.push(s.to_string());
+                        }
+                    }
+                }
+                if let Some(routes) = iface["route"].as_array() {
+                    for r in routes {
+                        if r["target"].as_str() == Some("0.0.0.0") && r["mask"].as_u64() == Some(0) {
+                            primary_iface = Some(dev.to_string());
+                            gateway = r["nexthop"].as_str().map(String::from);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let now = Instant::now();
+    let mut map = host_states.lock().expect("ssh state lock");
+    let st = map.entry(host_id.to_string()).or_default();
+
+    let mut ifaces = Vec::new();
+    let mut rx_total = 0.0_f64;
+    let mut tx_total = 0.0_f64;
+
+    if let Ok(v) = serde_json::from_str::<Value>(devices_json) {
+        if let Some(obj) = v.as_object() {
+            for (name, val) in obj {
+                if name == "lo" {
+                    continue;
+                }
+                let stats = &val["statistics"];
+                let rx_b = stats["rx_bytes"].as_u64().unwrap_or(0);
+                let tx_b = stats["tx_bytes"].as_u64().unwrap_or(0);
+                let (rx_rate, tx_rate) = if let Some((old_rx, old_tx, old_at)) =
+                    st.net_prev.insert(name.clone(), (rx_b, tx_b, now))
+                {
+                    let dt = now.saturating_duration_since(old_at).as_secs_f64();
+                    if dt > 0.1 && rx_b >= old_rx && tx_b >= old_tx {
+                        (
+                            (rx_b - old_rx) as f64 / 1_048_576.0 / dt,
+                            (tx_b - old_tx) as f64 / 1_048_576.0 / dt,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                };
+                if !name.starts_with("br-") {
+                    rx_total += rx_rate;
+                    tx_total += tx_rate;
+                }
+                let speed_mbps = val["speed"]
+                    .as_str()
+                    .and_then(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok())
+                    .filter(|&v| v > 0);
+                let up = val["up"].as_bool().unwrap_or(false) && val["carrier"].as_bool() != Some(false);
+                ifaces.push(NetIface {
+                    ipv4: ipv4_map.remove(name).unwrap_or_default(),
+                    ipv6: ipv6_map.remove(name).unwrap_or_default(),
+                    mac: val["macaddr"].as_str().map(String::from),
+                    mtu: val["mtu"].as_u64().map(|m| m as u32),
+                    state: if up { "up".into() } else { "down".into() },
+                    speed_mbps,
+                    kind: if name.starts_with("wlan") || name.starts_with("phy") {
+                        "wifi".into()
+                    } else if name.starts_with("br-") {
+                        "virtual".into()
+                    } else {
+                        "ethernet".into()
+                    },
+                    name: name.clone(),
+                    rx_mb_s: ((rx_rate * 1000.0).round() / 1000.0) as f32,
+                    tx_mb_s: ((tx_rate * 1000.0).round() / 1000.0) as f32,
+                    total_rx_bytes: rx_b,
+                    total_tx_bytes: tx_b,
+                });
+            }
+        }
+    }
+
+    let primary_ip = primary_iface
+        .as_deref()
+        .and_then(|n| ifaces.iter().find(|i| i.name == n))
+        .and_then(|i| i.ipv4.first())
+        .or_else(|| ifaces.iter().find_map(|i| i.ipv4.first()))
+        .map(|s| s.split('/').next().unwrap_or(s).to_string());
+
+    NetworkSnapshot {
+        rx_mb_s: ((rx_total * 1000.0).round() / 1000.0) as f32,
+        tx_mb_s: ((tx_total * 1000.0).round() / 1000.0) as f32,
+        primary_iface,
+        primary_ip,
+        gateway,
+        dns,
+        ifaces,
+        listening_ports: Vec::new(),
+    }
+}
+
+fn parse_docker_section(text: &str) -> DockerSnapshot {
+    if text.trim().is_empty() {
+        return DockerSnapshot::default();
+    }
+    let mut server_version = None;
+    let mut ps_rows: Vec<&str> = Vec::new();
+    let mut inspect_by_id: HashMap<
+        String,
+        (i64, Option<String>, Option<String>, Option<i64>, Option<u32>, Option<String>, Option<String>),
+    > = HashMap::new();
+    let mut metrics_by_id: HashMap<String, (Option<f32>, Option<u64>, Option<u64>)> = HashMap::new();
+
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("VER:") {
+            if !v.trim().is_empty() {
+                server_version = Some(v.trim().to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("PS:") {
+            ps_rows.push(rest);
+        } else if let Some(rest) = line.strip_prefix("INS:") {
+            let p: Vec<&str> = rest.split('|').collect();
+            if p.len() >= 7 {
+                let id = p[0].trim().to_string();
+                let created = chrono::DateTime::parse_from_rfc3339(p[1].trim())
+                    .map(|d| d.timestamp())
+                    .unwrap_or(0);
+                let started_at = clean_docker_ts(p[2]);
+                let finished_at = clean_docker_ts(p[3]);
+                let exit_code = p[4].trim().parse::<i64>().ok();
+                let restart_count = p[5].trim().parse::<u32>().ok();
+                let restart_policy = (!p[6].trim().is_empty()).then(|| p[6].trim().to_string());
+                let ip_address = p.get(7).and_then(|s| s.split_whitespace().next()).map(String::from);
+                inspect_by_id.insert(
+                    id,
+                    (created, started_at, finished_at, exit_code, restart_count, restart_policy, ip_address),
+                );
+            }
+        } else if let Some(rest) = line.strip_prefix("MET:") {
+            let p: Vec<&str> = rest.split('|').collect();
+            if p.len() >= 3 {
+                let cpu = p[1].trim().trim_end_matches('%').parse::<f32>().ok();
+                let (used, lim) = parse_docker_mem_usage(p[2]);
+                metrics_by_id.insert(p[0].trim().to_string(), (cpu, used, lim));
+            }
+        }
+    }
+
+    let mut running = 0_u32;
+    let mut stopped = 0_u32;
+    let mut unhealthy = 0_u32;
+    let mut items = Vec::with_capacity(ps_rows.len());
+
+    for row in ps_rows {
+        let p: Vec<&str> = row.splitn(6, '|').collect();
+        if p.len() < 5 {
+            continue;
+        }
+        let id = p[0].trim().to_string();
+        let short_id: String = id.chars().take(12).collect();
+        let name = p[1].trim().trim_start_matches('/').to_string();
+        let image = p[2].trim().to_string();
+        let state = p[3].trim().to_string();
+        let status = p[4].trim().to_string();
+        let lower_st = status.to_ascii_lowercase();
+        let health = if lower_st.contains("(unhealthy)") {
+            Some("unhealthy".into())
+        } else if lower_st.contains("(healthy)") {
+            Some("healthy".into())
+        } else if lower_st.contains("starting") {
+            Some("starting".into())
+        } else {
+            None
+        };
+        let ports = p
+            .get(5)
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (created, started_at, finished_at, exit_code, restart_count, restart_policy, ip_address) =
+            inspect_by_id
+                .remove(&id)
+                .unwrap_or((0, None, None, None, None, None, None));
+        let (cpu_pct, mem_used_bytes, mem_limit_bytes) =
+            metrics_by_id.get(&id).copied().unwrap_or((None, None, None));
+
+        if state.eq_ignore_ascii_case("running") {
+            running += 1;
+        } else {
+            stopped += 1;
+        }
+        if matches!(health.as_deref(), Some("unhealthy")) {
+            unhealthy += 1;
+        }
+
+        items.push(ContainerItem {
+            id,
+            short_id,
+            name,
+            image,
+            state,
+            status,
+            health,
+            created,
+            started_at,
+            finished_at,
+            exit_code,
+            restart_count,
+            restart_policy,
+            cpu_pct,
+            mem_used_bytes,
+            mem_limit_bytes,
+            ip_address,
+            ports,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        let a_run = a.state.eq_ignore_ascii_case("running");
+        let b_run = b.state.eq_ignore_ascii_case("running");
+        b_run.cmp(&a_run).then_with(|| a.name.cmp(&b.name))
+    });
+
+    DockerSnapshot {
+        available: server_version.is_some() || !items.is_empty(),
+        server_version,
+        running,
+        stopped,
+        unhealthy,
+        items,
+    }
+}
+
+fn clean_docker_ts(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with("0001-01-01") {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn parse_docker_mem_usage(raw: &str) -> (Option<u64>, Option<u64>) {
+    let Some((a, b)) = raw.split_once('/') else {
+        return (None, None);
+    };
+    (parse_human_bytes(a.trim()), parse_human_bytes(b.trim()))
+}
+
+fn parse_human_bytes(s: &str) -> Option<u64> {
+    let num_end = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let val: f64 = s[..num_end].parse().ok()?;
+    let unit = s[num_end..].trim().to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "b" | "" => 1.0,
+        "kib" | "kb" => 1024.0,
+        "mib" | "mb" => 1024.0 * 1024.0,
+        "gib" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        "tib" | "tb" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((val * mult) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_target_parser_handles_ports_and_at_in_username() {
+        let a = parse_ssh_target("root@192.168.1.1").unwrap();
+        assert_eq!(a.destination, "root@192.168.1.1");
+        assert_eq!(a.port, None);
+
+        let b = parse_ssh_target("admin@corp.local@10.0.0.5:2222").unwrap();
+        assert_eq!(b.destination, "admin@corp.local@10.0.0.5");
+        assert_eq!(b.port, Some(2222));
+
+        assert!(parse_ssh_target("root@1.2.3.4; rm -rf /").is_err());
+    }
+
+    #[test]
+    fn lsblk_groups_partitions_under_physical_disks() {
+        let lsblk = r#"NAME="nvme0n1" TYPE="disk" SIZE="2000398934016" MODEL="Samsung 990 PRO" TRAN="nvme" ROTA="0" SERIAL="S123" MOUNTPOINT="" PKNAME=""
+NAME="nvme0n1p2" TYPE="part" SIZE="1999000000000" MODEL="" TRAN="" ROTA="0" SERIAL="" MOUNTPOINT="/" PKNAME="nvme0n1"
+NAME="sda" TYPE="disk" SIZE="16000900661248" MODEL="WDC WD160EDGZ" TRAN="sata" ROTA="1" SERIAL="W456" MOUNTPOINT="" PKNAME=""
+NAME="sda1" TYPE="part" SIZE="16000000000000" MODEL="" TRAN="" ROTA="1" SERIAL="" MOUNTPOINT="/home/zr/data16t" PKNAME="sda""#;
+        let df = "/dev/nvme0n1p2 ext4 1900000000 460000000 1440000000 25% /\n\
+                  tmpfs tmpfs 25000000 4000 24996000 1% /run\n\
+                  /dev/sda1 ext4 15000000000 6000000000 9000000000 40% /home/zr/data16t\n";
+        let mut mounts = parse_df_ptk_lines(df);
+        let phys = parse_lsblk_and_attach_mounts(lsblk, &mut mounts);
+        assert_eq!(phys.len(), 2);
+        let nvme = phys.iter().find(|d| d.name == "nvme0n1").unwrap();
+        assert_eq!(nvme.model.as_deref(), Some("Samsung 990 PRO"));
+        assert_eq!(nvme.rotational, Some(false));
+        assert_eq!(nvme.mounts.len(), 1);
+        assert_eq!(nvme.mounts[0].mount, "/");
+    }
+}
