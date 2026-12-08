@@ -404,7 +404,19 @@ async fn host_container_logs_stream(
 struct DiskScanQuery {
     path: String,
     #[serde(default)]
-    refresh: bool,
+    refresh: Option<String>,
+}
+
+impl DiskScanQuery {
+    fn is_refresh(&self) -> bool {
+        matches!(
+            self.refresh
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "yes")
+        )
+    }
 }
 
 async fn host_disk_scan(
@@ -413,7 +425,7 @@ async fn host_disk_scan(
     Query(q): Query<DiskScanQuery>,
 ) -> Response {
     let key = (host_id.clone(), q.path.clone());
-    if !q.refresh {
+    if !q.is_refresh() {
         if let Some(mut cached) = state
             .disk_scan_cache
             .read()

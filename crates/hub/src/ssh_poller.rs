@@ -587,27 +587,29 @@ pub async fn remote_disk_scan(
     {
         return Err(anyhow!("Invalid remote scan path"));
     }
-    // Uses POSIX-safe du; falls back from GNU `-B1 -d 1` to BusyBox `-k -d 1`
+    // Probe GNU `-B1 --max-depth` capability on /dev/null (<1ms) instead of running `du` twice on `$p`.
+    // Ignore non-zero `du` exit status caused by unreadable subdirectories (e.g. /root, System Volume Information).
     let script = format!(
         r#"
 p='{clean}'
 [ -d "$p" ] || {{ echo "not a directory" >&2; exit 1; }}
-if du -x -B1 --max-depth=1 "$p" >/dev/null 2>&1; then
-  du -x -B1 --max-depth=1 "$p" 2>/dev/null | while IFS="$(printf '\t')" read -r sz path; do
+if du -x -B1 --max-depth=0 /dev/null >/dev/null 2>&1; then
+  (du -x -B1 --max-depth=1 "$p" 2>/dev/null || true) | while IFS="$(printf '\t')" read -r sz path; do
     [ "$path" = "$p" ] && continue
     t="f"; [ -d "$path" ] && t="d"
     printf '%s\t%s\t%s\n' "$sz" "$t" "$path"
   done
 else
-  du -x -k -d 1 "$p" 2>/dev/null | while IFS="$(printf '\t')" read -r sz path; do
+  (du -x -k -d 1 "$p" 2>/dev/null || true) | while IFS="$(printf '\t')" read -r sz path; do
     [ "$path" = "$p" ] && continue
     t="f"; [ -d "$path" ] && t="d"
     printf '%s\t%s\t%s\n' "$((sz * 1024))" "$t" "$path"
   done
 fi
+exit 0
 "#
     );
-    let (out, _) = run_ssh_script(address, ssh_key, "sh -s", &script, 30).await?;
+    let (out, _) = run_ssh_script(address, ssh_key, "sh -s", &script, 120).await?;
     let mut entries = Vec::new();
     for line in out.lines() {
         let mut parts = line.splitn(3, '\t');

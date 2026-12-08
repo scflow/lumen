@@ -30,14 +30,20 @@
     scanError = null;
     try {
       const r = await fetch(
-        `/api/v1/hosts/${encodeURIComponent(store.hostId)}/disk-scan?path=${encodeURIComponent(path)}&refresh=${refresh ? '1' : '0'}`,
+        `/api/v1/hosts/${encodeURIComponent(store.hostId)}/disk-scan?path=${encodeURIComponent(path)}&refresh=${refresh ? 'true' : 'false'}`,
       );
-      const j = await r.json();
-      if (!r.ok) {
-        scanError = j.error || 'Scan failed';
+      const rawText = await r.text();
+      let j: (DiskScanResult & { error?: string }) | null = null;
+      try {
+        j = rawText ? (JSON.parse(rawText) as DiskScanResult & { error?: string }) : null;
+      } catch {
+        j = null;
+      }
+      if (!r.ok || !j) {
+        scanError = j?.error || rawText || `Scan failed (HTTP ${r.status})`;
         scanData = null;
       } else {
-        scanData = j as DiskScanResult;
+        scanData = j;
       }
     } catch (e) {
       scanError = String(e);
