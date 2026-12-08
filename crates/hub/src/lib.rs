@@ -28,6 +28,12 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+/// Optional desktop-host zoom bridge (implemented by `lumen-desktop` via Tauri WebView2).
+pub trait DesktopZoomHandler: Send + Sync {
+    fn get_zoom(&self) -> f64;
+    fn set_zoom(&self, factor: f64) -> Result<f64, String>;
+}
+
 pub struct AppState {
     pub ring: RingStore,
     pub storage: Arc<Storage>,
@@ -38,9 +44,10 @@ pub struct AppState {
     pub agent_token: Option<String>,
     pub disk_scan_cache:
         std::sync::RwLock<std::collections::HashMap<(String, String), lumen_core::DiskScanResult>>,
+    pub desktop_zoom: Option<Arc<dyn DesktopZoomHandler>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HubConfig {
     /// IPv4 address to bind HTTP server on (`[0,0,0,0]` for server, `[127,0,0,1]` for desktop).
     pub bind_ip: [u8; 4],
@@ -56,6 +63,7 @@ pub struct HubConfig {
     pub data_dir: PathBuf,
     pub host_root: Option<String>,
     pub agent_token: Option<String>,
+    pub desktop_zoom: Option<Arc<dyn DesktopZoomHandler>>,
 }
 
 impl Default for HubConfig {
@@ -71,6 +79,7 @@ impl Default for HubConfig {
             data_dir: PathBuf::from("./data"),
             host_root: None,
             agent_token: None,
+            desktop_zoom: None,
         }
     }
 }
@@ -140,6 +149,7 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
         write_tx,
         agent_token: cfg.agent_token.clone(),
         disk_scan_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
+        desktop_zoom: cfg.desktop_zoom.clone(),
     });
 
     let cancel = CancellationToken::new();

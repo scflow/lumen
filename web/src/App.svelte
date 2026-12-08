@@ -30,15 +30,43 @@
 
   onMount(() => {
     store.start();
+    let lastWheelAt = 0;
+
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         store.commandOpen = !store.commandOpen;
+        return;
+      }
+      if (store.desktopZoomSupported && (e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') {
+          e.preventDefault();
+          store.zoomIn();
+        } else if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
+          e.preventDefault();
+          store.zoomOut();
+        } else if (e.key === '0' || e.code === 'Numpad0') {
+          e.preventDefault();
+          store.resetZoom();
+        }
       }
     };
-    window.addEventListener('keydown', onKey);
+
+    const onWheel = (e: WheelEvent) => {
+      if (!store.desktopZoomSupported || !(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelAt < 65) return;
+      lastWheelAt = now;
+      if (e.deltaY < 0) store.zoomIn();
+      else if (e.deltaY > 0) store.zoomOut();
+    };
+
+    window.addEventListener('keydown', onKey, { capture: true });
+    window.addEventListener('wheel', onWheel, { passive: false, capture: true });
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, { capture: true });
+      window.removeEventListener('wheel', onWheel, { capture: true });
       store.stop();
     };
   });
@@ -140,4 +168,12 @@
   <AddHostModal />
   <CommandPalette />
   <LogDrawer />
+
+  {#if store.desktopZoomSupported && store.zoomToastVisible}
+    <div
+      class="num mono pointer-events-none fixed right-5 bottom-5 z-50 rounded-[9px] border border-[var(--border-strong)] bg-[var(--surface)]/95 px-3 py-1.5 text-xs font-semibold text-[var(--ink)] shadow-lg backdrop-blur-sm"
+    >
+      {Math.round(store.zoom * 100)}%
+    </div>
+  {/if}
 </div>

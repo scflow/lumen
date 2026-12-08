@@ -48,6 +48,10 @@ class LumenStore {
   addHostTab = $state<'config' | 'ssh' | 'agent'>('config');
   logContainer = $state<ContainerItem | null>(null);
 
+  desktopZoomSupported = $state<boolean>(false);
+  zoom = $state<number>(1.0);
+  zoomToastVisible = $state<boolean>(false);
+
   openAddHost(tab: 'config' | 'ssh' | 'agent' = 'config') {
     this.addHostTab = tab;
     this.addHostOpen = true;
@@ -57,6 +61,7 @@ class LumenStore {
   private histAbort: AbortController | null = null;
   private reconnectTimer: number | null = null;
   private histTimer: number | null = null;
+  private zoomToastTimer: number | null = null;
 
   snapshot = $derived<HostSnapshot | null>(this.snapshots[this.hostId] ?? null);
   currentHostSummary = $derived<HostSummary | null>(
@@ -140,6 +145,7 @@ class LumenStore {
   }
 
   start() {
+    this.fetchDesktopZoom();
     this.fetchFleet();
     this.fetchHostRecords();
     this.fetchSnapshot(this.hostId);
@@ -162,6 +168,61 @@ class LumenStore {
     this.histAbort?.abort();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.histTimer) clearInterval(this.histTimer);
+    if (this.zoomToastTimer) clearTimeout(this.zoomToastTimer);
+  }
+
+  async fetchDesktopZoom() {
+    try {
+      const r = await fetch('/api/v1/desktop/zoom');
+      if (!r.ok) return;
+      const j = (await r.json()) as { supported?: boolean; factor?: number };
+      this.desktopZoomSupported = Boolean(j.supported);
+      if (typeof j.factor === 'number' && Number.isFinite(j.factor)) {
+        this.zoom = j.factor;
+      }
+    } catch {}
+  }
+
+  async setZoom(target: number, showToast = true) {
+    if (!this.desktopZoomSupported) return;
+    const clamped = Math.round(Math.min(2.0, Math.max(0.5, target)) * 100) / 100;
+    this.zoom = clamped;
+    if (showToast) {
+      this.zoomToastVisible = true;
+      if (this.zoomToastTimer) clearTimeout(this.zoomToastTimer);
+      this.zoomToastTimer = window.setTimeout(() => {
+        this.zoomToastVisible = false;
+      }, 950);
+    }
+    try {
+      const r = await fetch('/api/v1/desktop/zoom', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ factor: clamped }),
+      });
+      if (r.ok) {
+        const j = (await r.json()) as { factor?: number };
+        if (typeof j.factor === 'number' && Number.isFinite(j.factor)) {
+          this.zoom = j.factor;
+        }
+      }
+    } catch {}
+  }
+
+  zoomIn() {
+    const steps = [0.5, 0.65, 0.75, 0.85, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.75, 2.0];
+    const next = steps.find((s) => s > this.zoom + 0.005) ?? 2.0;
+    this.setZoom(next);
+  }
+
+  zoomOut() {
+    const steps = [0.5, 0.65, 0.75, 0.85, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.75, 2.0];
+    const prev = [...steps].reverse().find((s) => s < this.zoom - 0.005) ?? 0.5;
+    this.setZoom(prev);
+  }
+
+  resetZoom() {
+    this.setZoom(1.0);
   }
 
   private connectStream() {

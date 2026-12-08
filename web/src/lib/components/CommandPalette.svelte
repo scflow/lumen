@@ -83,6 +83,31 @@
       label: i18n.t('cmd.toggle_lang'),
       run: () => i18n.toggle(),
     });
+    if (store.desktopZoomSupported) {
+      out.push(
+        {
+          id: 'zoom-in',
+          group: i18n.t('cmd.group_action'),
+          label: i18n.lang === 'zh' ? '放大界面' : 'Zoom In',
+          hint: 'Ctrl +',
+          run: () => store.zoomIn(),
+        },
+        {
+          id: 'zoom-out',
+          group: i18n.t('cmd.group_action'),
+          label: i18n.lang === 'zh' ? '缩小界面' : 'Zoom Out',
+          hint: 'Ctrl -',
+          run: () => store.zoomOut(),
+        },
+        {
+          id: 'zoom-reset',
+          group: i18n.t('cmd.group_action'),
+          label: i18n.lang === 'zh' ? '重置缩放 (100%)' : 'Reset Zoom (100%)',
+          hint: 'Ctrl 0',
+          run: () => store.resetZoom(),
+        },
+      );
+    }
 
     const q = query.trim().toLowerCase();
     if (!q) return out.slice(0, 14);

@@ -7,6 +7,7 @@
     HardDrive,
     Languages,
     LayoutGrid,
+    Minus,
     Moon,
     Network,
     Plus,
@@ -143,6 +144,39 @@
       </span>
       <span class="mono text-[10.5px]">⌘K</span>
     </button>
+
+    {#if store.desktopZoomSupported}
+      <div
+        class="mb-2 flex items-center justify-between rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-1 py-0.5 text-xs"
+      >
+        <button
+          type="button"
+          onclick={() => store.zoomOut()}
+          disabled={store.zoom <= 0.51}
+          title={i18n.lang === 'zh' ? '缩小 (Ctrl -)' : 'Zoom out (Ctrl -)'}
+          class="inline-flex h-6 w-7 cursor-pointer items-center justify-center rounded-[6px] text-[var(--ink-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-35"
+        >
+          <Minus class="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onclick={() => store.resetZoom()}
+          title={i18n.lang === 'zh' ? '重置为 100% (Ctrl 0)' : 'Reset to 100% (Ctrl 0)'}
+          class="num mono flex-1 cursor-pointer rounded-[6px] py-0.5 text-center text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+        >
+          {Math.round(store.zoom * 100)}%
+        </button>
+        <button
+          type="button"
+          onclick={() => store.zoomIn()}
+          disabled={store.zoom >= 1.99}
+          title={i18n.lang === 'zh' ? '放大 (Ctrl +)' : 'Zoom in (Ctrl +)'}
+          class="inline-flex h-6 w-7 cursor-pointer items-center justify-center rounded-[6px] text-[var(--ink-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-35"
+        >
+          <Plus class="h-3.5 w-3.5" />
+        </button>
+      </div>
+    {/if}
 
     <div class="flex items-center justify-between gap-1.5">
       <button

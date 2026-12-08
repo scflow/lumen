@@ -64,6 +64,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/alerts", get(get_alerts))
         .route("/api/v1/alerts/rules", post(create_alert_rule))
         .route("/api/v1/alerts/rules/{id}", delete(delete_alert_rule))
+        .route(
+            "/api/v1/desktop/zoom",
+            get(get_desktop_zoom).post(set_desktop_zoom),
+        )
         .route("/api/v1/ingest", post(agent_ingest))
         .with_state(state);
 
@@ -80,6 +84,47 @@ async fn healthz() -> impl IntoResponse {
         "name": "lumen",
         "version": lumen_core::VERSION,
     }))
+}
+
+#[derive(Deserialize)]
+struct ZoomReq {
+    factor: f64,
+}
+
+async fn get_desktop_zoom(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Some(ctrl) = &state.desktop_zoom {
+        Json(json!({ "supported": true, "factor": ctrl.get_zoom() })).into_response()
+    } else {
+        Json(json!({ "supported": false, "factor": 1.0 })).into_response()
+    }
+}
+
+async fn set_desktop_zoom(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ZoomReq>,
+) -> Response {
+    let Some(ctrl) = &state.desktop_zoom else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "supported": false, "error": "Desktop zoom unavailable outside desktop app" })),
+        )
+            .into_response();
+    };
+    if !req.factor.is_finite() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid zoom factor" })),
+        )
+            .into_response();
+    }
+    match ctrl.set_zoom(req.factor) {
+        Ok(factor) => Json(json!({ "supported": true, "factor": factor })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_fleet(State(state): State<Arc<AppState>>) -> impl IntoResponse {

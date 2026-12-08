@@ -26,6 +26,7 @@ async fn main() -> anyhow::Result<()> {
         agent_token: std::env::var("LUMEN_AGENT_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty()),
+        desktop_zoom: None,
     };
 
     let hub = start_hub(cfg).await?;

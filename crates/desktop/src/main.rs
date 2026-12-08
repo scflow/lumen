@@ -4,19 +4,74 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use lumen_hub::{start_hub, EmbeddedHub, HubConfig};
+use lumen_hub::{start_hub, DesktopZoomHandler, EmbeddedHub, HubConfig};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tracing::{error, info, warn};
 
+const MIN_ZOOM: f64 = 0.5;
+const MAX_ZOOM: f64 = 2.0;
+
+struct DesktopZoomController {
+    app: AppHandle,
+    zoom_file: PathBuf,
+    factor: Mutex<f64>,
+}
+
+impl DesktopZoomController {
+    fn new(app: AppHandle, data_dir: &Path) -> Self {
+        let zoom_file = data_dir.join("ui_zoom.txt");
+        let saved = std::fs::read_to_string(&zoom_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(MIN_ZOOM, MAX_ZOOM) * 100.0).round() / 100.0)
+            .unwrap_or(1.0);
+        Self {
+            app,
+            zoom_file,
+            factor: Mutex::new(saved),
+        }
+    }
+
+    fn apply_saved(&self) {
+        let factor = self.get_zoom();
+        if (factor - 1.0).abs() > 0.001 {
+            if let Some(win) = self.app.get_webview_window("main") {
+                let _ = win.set_zoom(factor);
+            }
+        }
+    }
+}
+
+impl DesktopZoomHandler for DesktopZoomController {
+    fn get_zoom(&self) -> f64 {
+        *self.factor.lock().expect("zoom lock")
+    }
+
+    fn set_zoom(&self, factor: f64) -> Result<f64, String> {
+        let clamped = (factor.clamp(MIN_ZOOM, MAX_ZOOM) * 100.0).round() / 100.0;
+        if let Some(win) = self.app.get_webview_window("main") {
+            win.set_zoom(clamped).map_err(|e| e.to_string())?;
+        }
+        *self.factor.lock().expect("zoom lock") = clamped;
+        if let Some(parent) = self.zoom_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&self.zoom_file, format!("{clamped:.2}"));
+        Ok(clamped)
+    }
+}
+
 struct HubState {
     hub: Mutex<Option<EmbeddedHub>>,
     url: String,
     data_dir: PathBuf,
+    zoom: Arc<DesktopZoomController>,
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -150,6 +205,7 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let data_dir = resolve_data_dir(&handle);
+            let zoom_ctrl = Arc::new(DesktopZoomController::new(handle.clone(), &data_dir));
 
             // Loopback-only embedded Hub (fixed preferred port 19900 so WebView2 localStorage
             // persists theme/language cleanly, with automatic fallback if busy).
@@ -164,6 +220,7 @@ fn main() {
                 data_dir: data_dir.clone(),
                 host_root: None,
                 agent_token: None,
+                desktop_zoom: Some(zoom_ctrl.clone()),
             };
 
             // Run `start_hub` on a Tokio worker thread (never the main UI thread):
@@ -180,9 +237,10 @@ fn main() {
                 hub: Mutex::new(Some(hub)),
                 url: hub_url.clone(),
                 data_dir: data_dir.clone(),
+                zoom: zoom_ctrl.clone(),
             });
 
-            // Build native system tray with show/hide, autostart toggle, data folder, and clean exit
+            // Build native system tray with show/hide, autostart toggle, zoom reset, data folder, and clean exit
             let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
             let mi_show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
             let mi_hide = MenuItem::with_id(app, "hide", "最小化到托盘", true, None::<&str>)?;
@@ -195,6 +253,8 @@ fn main() {
                 autostart_enabled,
                 None::<&str>,
             )?;
+            let mi_reset_zoom =
+                MenuItem::with_id(app, "reset_zoom", "重置界面缩放 (100%)", true, None::<&str>)?;
             let mi_data = MenuItem::with_id(app, "open_data", "打开数据目录", true, None::<&str>)?;
             let mi_browser =
                 MenuItem::with_id(app, "open_browser", "在浏览器中打开", true, None::<&str>)?;
@@ -208,6 +268,7 @@ fn main() {
                     &mi_hide,
                     &sep1,
                     &mi_autostart,
+                    &mi_reset_zoom,
                     &mi_data,
                     &mi_browser,
                     &sep2,
@@ -256,6 +317,10 @@ fn main() {
                             }
                         }
                     }
+                    "reset_zoom" => {
+                        let st = app.state::<HubState>();
+                        let _ = st.zoom.set_zoom(1.0);
+                    }
                     "open_data" => {
                         let st = app.state::<HubState>();
                         open_folder(&st.data_dir);
@@ -286,10 +351,15 @@ fn main() {
             let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
                 .title("Lumen")
                 .inner_size(1360.0, 860.0)
-                .min_inner_size(960.0, 640.0)
+                .min_inner_size(800.0, 560.0)
+                .resizable(true)
+                .maximizable(true)
+                .minimizable(true)
                 .center()
                 .visible(!start_minimized)
                 .build()?;
+
+            zoom_ctrl.apply_saved();
 
             if !start_minimized {
                 let _ = win.set_focus();
