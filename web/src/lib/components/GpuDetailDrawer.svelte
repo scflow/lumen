@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Cpu, Eye, EyeOff, X } from 'lucide-svelte';
-  import { fmtVram, gpuServiceLabel, sevColor } from '../format';
+  import { fmtElapsed, fmtVram, gpuServiceLabel, sevColor } from '../format';
   import { i18n } from '../i18n.svelte';
   import { drawer, focusPanel, scrim } from '../overlay';
   import { store } from '../store.svelte';
@@ -313,6 +313,7 @@
                   <tr>
                     <th>{i18n.lang === 'zh' ? '服务 / 容器' : 'Service'}</th>
                     <th>PID</th>
+                    <th class="text-right">{i18n.t('process.elapsed')}</th>
                     <th>{i18n.lang === 'zh' ? '类型' : 'Type'}</th>
                     <th>{i18n.lang === 'zh' ? '命令行' : 'Command'}</th>
                     <th class="text-right">{i18n.t('gpu.vram')}</th>
@@ -329,6 +330,7 @@
                         </span>
                       </td>
                       <td class="num mono text-[var(--ink-muted)]">{p.pid}</td>
+                      <td class="num mono whitespace-nowrap text-right">{fmtElapsed(p.elapsed_s)}</td>
                       <td>
                         <span class="tag tag-neutral">{p.kind ?? 'compute'}</span>
                       </td>

@@ -1,4 +1,5 @@
 import { isTauri } from '@tauri-apps/api/core';
+import { version } from '../../package.json';
 import { gpuServiceLabel } from './format';
 import type {
   AiServerConfig,
@@ -30,9 +31,10 @@ class LumenStore {
   tab = $state<TabId>('overview');
   hostId = $state<string>('local');
   range = $state<TimeRange>('1h');
-  theme = $state<ThemeMode>('dark');
+  themeMode = $state<ThemeMode>('system');
+  theme = $state<'light' | 'dark'>('light');
   connected = $state<boolean>(false);
-  version = $state<string>('0.1.0');
+  version = $state<string>(version);
 
   fleet = $state<HostSummary[]>([]);
   hostRecords = $state<HostRecord[]>([]);
@@ -67,6 +69,8 @@ class LumenStore {
   private histTimer: number | null = null;
   private zoomToastTimer: number | null = null;
   private savedTheme = false;
+  private colorScheme = window.matchMedia('(prefers-color-scheme: dark)');
+  private onSchemeChange = () => this.applyTheme();
   private pendingWindowTheme: Promise<void> | null = null;
 
   snapshot = $derived<HostSnapshot | null>(this.snapshots[this.hostId] ?? null);
@@ -91,11 +95,9 @@ class LumenStore {
 
     try {
       const savedTheme = localStorage.getItem('lumen_theme') as ThemeMode | null;
-      if (savedTheme === 'light' || savedTheme === 'dark') {
-        this.theme = savedTheme;
+      if (savedTheme === 'system' || savedTheme === 'light' || savedTheme === 'dark') {
+        this.themeMode = savedTheme;
         this.savedTheme = true;
-      } else if (window.matchMedia('(prefers-color-scheme: light)').matches) {
-        this.theme = 'light';
       }
     } catch {}
     this.applyTheme();
@@ -111,6 +113,9 @@ class LumenStore {
   }
 
   applyTheme() {
+    this.theme = this.themeMode === 'system'
+      ? (this.colorScheme.matches ? 'dark' : 'light')
+      : this.themeMode;
     if (typeof document !== 'undefined') {
       document.documentElement.setAttribute('data-theme', this.theme);
     }
@@ -121,10 +126,10 @@ class LumenStore {
   }
 
   setTheme(theme: ThemeMode) {
-    this.theme = theme;
+    this.themeMode = theme;
     this.savedTheme = true;
     try {
-      localStorage.setItem('lumen_theme', this.theme);
+      localStorage.setItem('lumen_theme', theme);
     } catch {}
     this.applyTheme();
     this.syncWindowTheme();
@@ -132,14 +137,14 @@ class LumenStore {
 
   private syncWindowTheme() {
     if (!this.desktopZoomSupported || this.pendingWindowTheme) return;
-    const theme = this.theme;
+    const theme = this.themeMode;
     this.pendingWindowTheme = fetch('/api/v1/desktop/theme', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ theme }),
     }).then(() => {}).catch(() => {}).finally(() => {
       this.pendingWindowTheme = null;
-      if (this.theme !== theme) this.syncWindowTheme();
+      if (this.themeMode !== theme) this.syncWindowTheme();
     });
   }
 
@@ -171,6 +176,8 @@ class LumenStore {
   }
 
   start() {
+    this.colorScheme.addEventListener('change', this.onSchemeChange);
+    this.applyTheme();
     this.fetchDesktopZoom();
     this.fetchFleet();
     this.fetchHostRecords();
@@ -189,6 +196,7 @@ class LumenStore {
   }
 
   stop() {
+    this.colorScheme.removeEventListener('change', this.onSchemeChange);
     this.es?.close();
     this.es = null;
     this.histAbort?.abort();
@@ -208,11 +216,11 @@ class LumenStore {
       if (typeof j.factor === 'number' && Number.isFinite(j.factor)) {
         this.zoom = j.factor;
       }
-      if (j.supported && !this.savedTheme && (j.theme === 'light' || j.theme === 'dark')) {
-        this.theme = j.theme;
+      if (j.supported && !this.savedTheme && j.theme) {
+        this.themeMode = j.theme;
         this.applyTheme();
       }
-      if (this.theme !== j.theme) this.syncWindowTheme();
+      if (this.themeMode !== j.theme) this.syncWindowTheme();
     } catch {}
   }
 

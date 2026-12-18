@@ -28,6 +28,7 @@
       { value: 'add-host', label: i18n.t('cmd.add_host'), run: () => store.openAddHost() },
       { value: 'settings', label: i18n.t('settings.title'), keywords: ['Settings', 'Preferences'], run: () => (store.settingsOpen = true) },
       { value: 'theme', label: i18n.t('cmd.toggle_theme'), run: () => store.toggleTheme() },
+      { value: 'theme-system', label: i18n.lang === 'zh' ? '外观跟随系统' : 'Use System Appearance', run: () => store.setTheme('system') },
       { value: 'language', label: i18n.t('cmd.toggle_lang'), run: () => i18n.toggle() },
       ...ranges.map((range) => ({
         value: `range-${range}`, label: range, keywords: [i18n.t('cmd.group_range')],

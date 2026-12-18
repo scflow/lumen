@@ -4,7 +4,7 @@
   import MiniMetricSpark from '../components/MiniMetricSpark.svelte';
   import StackedAreaChart from '../components/StackedAreaChart.svelte';
   import SyncChart from '../components/SyncChart.svelte';
-  import { fmtVram, gpuServiceLabel } from '../format';
+  import { fmtElapsed, fmtVram, gpuServiceLabel } from '../format';
   import { i18n } from '../i18n.svelte';
   import GlassSegments from '../liquid-glass/GlassSegments.svelte';
   import GlassSelect from '../liquid-glass/GlassSelect.svelte';
@@ -270,6 +270,7 @@
       gpuIndex: number;
       gpuTotalMb: number;
       pid: number;
+      elapsed: number | null | undefined;
       service: string;
       isContainer: boolean;
       kind: string;
@@ -283,6 +284,7 @@
           gpuIndex: g.index,
           gpuTotalMb: g.vram_total_mb,
           pid: p.pid,
+          elapsed: p.elapsed_s,
           service: gpuServiceLabel(p),
           isContainer: Boolean(p.container),
           kind: p.kind ?? 'compute',
@@ -709,6 +711,7 @@
                 <th>GPU</th>
                 <th>{i18n.lang === 'zh' ? '服务 / 容器' : 'Service'}</th>
                 <th>PID</th>
+                <th class="text-right">{i18n.t('process.elapsed')}</th>
                 <th>{i18n.lang === 'zh' ? '类型' : 'Kind'}</th>
                 <th>{i18n.lang === 'zh' ? '进程命令' : 'Command'}</th>
                 <th class="text-right">{i18n.t('gpu.vram')}</th>
@@ -728,6 +731,7 @@
                     </span>
                   </td>
                   <td class="num mono whitespace-nowrap text-[var(--ink-muted)]">{r.pid}</td>
+                  <td class="num mono whitespace-nowrap text-right">{fmtElapsed(r.elapsed)}</td>
                   <td class="whitespace-nowrap">
                     <span class="tag tag-neutral">{r.kind}</span>
                   </td>

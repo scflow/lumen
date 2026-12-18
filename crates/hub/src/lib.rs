@@ -11,6 +11,7 @@ pub mod ring;
 pub mod ssh_config;
 pub mod ssh_poller;
 pub mod storage;
+mod updates;
 
 use alerts::AlertEngine;
 use chrono::Utc;
@@ -31,6 +32,7 @@ use tracing::{error, info, warn};
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DesktopTheme {
+    System,
     Light,
     Dark,
 }

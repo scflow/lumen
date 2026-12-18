@@ -68,6 +68,9 @@ pub struct MemorySnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessItem {
     pub pid: u32,
+    /// Wall time since process start, when reported by the host.
+    #[serde(default)]
+    pub elapsed_s: Option<u64>,
     pub user: String,
     pub name: String,
     #[serde(default)]
@@ -254,6 +257,9 @@ pub struct GpuDevice {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuProcess {
     pub pid: u32,
+    /// Wall time since process start, including time before GPU use.
+    #[serde(default)]
+    pub elapsed_s: Option<u64>,
     pub name: String,
     #[serde(default)]
     pub container: Option<String>,

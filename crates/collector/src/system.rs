@@ -28,7 +28,7 @@ pub struct SystemPart {
     pub physical_disks: Vec<PhysicalDisk>,
     pub disk_io: DiskIoSnapshot,
     pub network: NetworkSnapshot,
-    pub pid_names: HashMap<u32, String>,
+    pub pid_info: HashMap<u32, (String, Option<u64>)>,
 }
 
 pub struct SystemCollector {
@@ -282,6 +282,8 @@ impl SystemCollector {
                 let name = p.name().to_string_lossy().to_string();
                 ProcessItem {
                     pid: pid.as_u32(),
+                    // Protected Windows processes may report an unknown start time (0).
+                    elapsed_s: (p.start_time() != 0).then(|| p.run_time()),
                     user,
                     cmd: if cmd_str.is_empty() {
                         name.clone()
@@ -297,6 +299,11 @@ impl SystemCollector {
                     disk_write_b_s: wb,
                 }
             })
+            .collect();
+        // GPU workloads can fall outside the top 40, especially when idle.
+        let pid_info = processes
+            .iter()
+            .map(|p| (p.pid, (p.name.clone(), p.elapsed_s)))
             .collect();
         // Keep top 40 covering both CPU hogs and memory/IO hogs
         processes.sort_by(|a, b| {
@@ -407,13 +414,6 @@ impl SystemCollector {
             listening_ports: Vec::new(),
         };
 
-        let pid_names = self
-            .sys
-            .processes()
-            .iter()
-            .map(|(pid, p)| (pid.as_u32(), p.name().to_string_lossy().to_string()))
-            .collect();
-
         SystemPart {
             hostname,
             os_name,
@@ -429,7 +429,7 @@ impl SystemCollector {
             physical_disks,
             disk_io,
             network,
-            pid_names,
+            pid_info,
         }
     }
 

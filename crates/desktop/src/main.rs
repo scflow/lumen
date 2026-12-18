@@ -38,6 +38,7 @@ impl DesktopWindowController {
         let theme = std::fs::read_to_string(&theme_file)
             .ok()
             .and_then(|value| match value.trim() {
+                "system" => Some(DesktopTheme::System),
                 "light" => Some(DesktopTheme::Light),
                 "dark" => Some(DesktopTheme::Dark),
                 _ => None,
@@ -61,18 +62,19 @@ impl DesktopWindowController {
     }
 }
 
-fn native_theme(theme: DesktopTheme) -> Theme {
+fn native_theme(theme: DesktopTheme) -> Option<Theme> {
     match theme {
-        DesktopTheme::Light => Theme::Light,
-        DesktopTheme::Dark => Theme::Dark,
+        DesktopTheme::System => None,
+        DesktopTheme::Light => Some(Theme::Light),
+        DesktopTheme::Dark => Some(Theme::Dark),
     }
 }
 
 // Match --bg while WebView2 is starting or resizing.
-fn window_background(theme: DesktopTheme) -> tauri::window::Color {
+fn window_background(theme: Theme) -> tauri::window::Color {
     match theme {
-        DesktopTheme::Light => tauri::window::Color(0xf3, 0xf5, 0xf9, 255),
-        DesktopTheme::Dark => tauri::window::Color(0x14, 0x17, 0x1d, 255),
+        Theme::Dark => tauri::window::Color(0x14, 0x17, 0x1d, 255),
+        _ => tauri::window::Color(0xf3, 0xf5, 0xf9, 255),
     }
 }
 
@@ -104,12 +106,10 @@ impl DesktopWindowHandler for DesktopWindowController {
             return Ok(());
         }
         let window = self.app.get_webview_window("main").ok_or("Desktop window unavailable")?;
-        window.set_theme(Some(native_theme(theme))).map_err(|err| err.to_string())?;
-        if let Err(err) = window.set_background_color(Some(window_background(theme))) {
-            warn!(%err, "Failed to update window background");
-        }
+        window.set_theme(native_theme(theme)).map_err(|err| err.to_string())?;
         *current = Some(theme);
         let label = match theme {
+            DesktopTheme::System => "system",
             DesktopTheme::Light => "light",
             DesktopTheme::Dark => "dark",
         };
@@ -260,6 +260,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -423,9 +424,9 @@ fn main() {
                 .minimizable(true)
                 .center()
                 .visible(!start_minimized);
-            let builder = match window_ctrl.get_theme() {
+            let builder = match window_ctrl.get_theme().and_then(native_theme) {
                 Some(theme) => builder
-                    .theme(Some(native_theme(theme)))
+                    .theme(Some(theme))
                     .background_color(window_background(theme)),
                 None => builder,
             };
@@ -435,10 +436,13 @@ fn main() {
             #[cfg(windows)]
             let builder = {
                 app.add_capability(
-                    tauri::ipc::CapabilityBuilder::new("main-caption")
+                    tauri::ipc::CapabilityBuilder::new("main-desktop")
                         .window("main")
                         .local(false)
                         .remote(hub_url.clone())
+                        .permission("updater:allow-check")
+                        .permission("updater:allow-download-and-install")
+                        .permission("core:resources:allow-close")
                         .permission("core:window:allow-start-dragging")
                         .permission("core:window:allow-internal-toggle-maximize")
                         .permission("core:window:allow-is-maximized")
@@ -454,6 +458,9 @@ fn main() {
                     )
             };
             let win = builder.build()?;
+            if let Ok(theme) = win.theme() {
+                let _ = win.set_background_color(Some(window_background(theme)));
+            }
 
             window_ctrl.apply_saved();
 
@@ -464,6 +471,11 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::ThemeChanged(theme) = event {
+                if let Some(win) = window.get_webview_window("main") {
+                    let _ = win.set_background_color(Some(window_background(*theme)));
+                }
+            }
             // Clicking the top-right × hides to the system tray instead of killing telemetry
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();

@@ -49,6 +49,15 @@ export function fmtLinkSpeed(mbps: number | null | undefined): string {
   return `${mbps} Mbps`;
 }
 
+export function fmtElapsed(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '—';
+  const days = Math.floor(seconds / 86400);
+  const clock = [seconds / 3600 % 24, seconds / 60 % 60, seconds % 60]
+    .map((part) => String(Math.floor(part)).padStart(2, '0'))
+    .join(':');
+  return days ? `${days}d ${clock}` : clock;
+}
+
 export function fmtUptime(seconds: number): string {
   if (!seconds || seconds < 0) return '—';
   const d = Math.floor(seconds / 86400);

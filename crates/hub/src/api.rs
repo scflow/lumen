@@ -32,6 +32,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/v1/fleet", get(get_fleet))
+        .route("/api/v1/updates/latest", get(crate::updates::latest))
         .route("/api/v1/hosts", get(list_hosts).post(create_host))
         .route("/api/v1/hosts/test", post(test_host))
         .route("/api/v1/hosts/ssh-config", get(discover_ssh_config))

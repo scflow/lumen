@@ -8,7 +8,7 @@ export type TabId =
   | 'containers'
   | 'hosts';
 export type TimeRange = '15m' | '1h' | '6h' | '24h' | '7d';
-export type ThemeMode = 'dark' | 'light';
+export type ThemeMode = 'system' | 'dark' | 'light';
 
 export interface HostSnapshot {
   host_id: string;
@@ -54,6 +54,7 @@ export interface HostSnapshot {
 
 export interface ProcessItem {
   pid: number;
+  elapsed_s?: number | null;
   user: string;
   name: string;
   cmd: string;
@@ -189,6 +190,7 @@ export interface GpuDevice {
 
 export interface GpuProcess {
   pid: number;
+  elapsed_s?: number | null;
   name: string;
   container: string | null;
   kind: string | null;

@@ -6,8 +6,14 @@ Lightweight, single-binary homelab & GPU telemetry platform built with **Rust (A
 - **Single binary, ~15–25 MB RAM**: Web dashboard (`:9800`), REST/SSE API, embedded Svelte 5 UI, and read-only MCP server (`:9810/mcp`) run in one compiled Rust process.
 - **Direct NVML GPU telemetry**: Calls `nvml.dll` / `libnvidia-ml.so.1` in-process (<1 ms, zero `nvidia-smi` forks).
 - **Zero-ops sharded storage**: Metadata in `meta.db` (SQLite WAL), metrics in weekly shards (`metrics-YYYY-Www.db`) flushed in batched async transactions; retention cleanup deletes expired shard files in O(1).
-- **Native macOS / OrbStack-inspired UI**: Light & dark dual themes, 8 dedicated views, per-GPU small-multiples & stacked VRAM charts, synchronized `uPlot` crosshairs with zero-jitter floating tooltips, cached on-demand directory space explorer, full-lifecycle Docker control & live log drawer, `~/.ssh/config` auto-discovery & import, `Cmd/Ctrl + K` command palette, bilingual ZH/EN.
-- **Native Windows Desktop App (Tauri v2 + WebView2)**: Embedded `lumen-hub`, system tray close-to-background, single-instance guard, one-click Windows autostart, and NSIS/MSI installers (~6–8 MB).
+- **Native macOS / OrbStack-inspired UI**: System, light and dark themes, 8 dedicated views, per-GPU small-multiples & stacked VRAM charts, synchronized `uPlot` crosshairs with zero-jitter floating tooltips, cached on-demand directory space explorer, full-lifecycle Docker control & live log drawer, `~/.ssh/config` auto-discovery & import, `Cmd/Ctrl + K` command palette, bilingual ZH/EN.
+- **Native Windows Desktop App (Tauri v2 + WebView2)**: Embedded `lumen-hub`, system tray close-to-background, single-instance guard, one-click Windows autostart, and signed in-app updates, and NSIS/MSI installers.
+
+## Windows downloads and updates
+
+Get the [latest Windows x64 release](https://github.com/scflow/lumen/releases/latest). For an existing installation, use the same installer format for the first upgrade to v0.2.0. From v0.2.0 onward, open **Settings → Check for updates**, read the release notes and select **Update now**. The desktop app verifies the installer signature and version, then restarts after installation. The browser dashboard displays release notes and a link to GitHub.
+
+**Elapsed** shows time since a process started, including time before it began using a GPU. Values refresh with each host sample. A dash means the host could not report the start time or uses an older agent.
 
 ## Native Windows Installer (Tauri v2)
 
@@ -19,6 +25,16 @@ cd ..\crates\desktop
 ```
 
 Installers are emitted under `target\release\bundle\nsis\` and `target\release\bundle\msi\`.
+
+### Publishing a signed update
+
+Use the same version in the workspace, Tauri configuration and web package. After building both installers, run the following from the repository root with PowerShell 7 and the matching Tauri signing key available through the standard signing environment variables or the local Windows account's encrypted key.
+
+```powershell
+./deploy/sign-windows-release.ps1 -NotesFile ./release-notes.md
+```
+
+Attach both installers, `latest.json` and `SHA256SUMS.txt` from the bundle directory to the same stable GitHub Release, tagged `v<version>`. Use the same notes file for the GitHub release body. Keep the signing key outside the repository and back it up securely.
 
 ## Quick Start (Local Development)
 

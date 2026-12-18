@@ -41,7 +41,7 @@ impl LocalCollector {
 
         let mut gpus = {
             let mut g = self.gpu.lock().expect("gpu collector poisoned");
-            g.collect(&sys_part.pid_names)
+            g.collect(&sys_part.pid_info)
         };
 
         let (docker, ai_servers) = tokio::join!(

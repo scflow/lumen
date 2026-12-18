@@ -1,12 +1,15 @@
 <script lang="ts">
-  import { Languages, Minus, Monitor, Plus, SunMoon, X } from 'lucide-svelte';
+  import { Download, Languages, Minus, Monitor, Plus, RefreshCw, SunMoon, X } from 'lucide-svelte';
   import { i18n } from '../i18n.svelte';
   import GlassSegments from '../liquid-glass/GlassSegments.svelte';
   import GlassSurface from '../liquid-glass/GlassSurface.svelte';
+  import UpdateDialog from './UpdateDialog.svelte';
   import { store } from '../store.svelte';
 
   let dialog: HTMLDialogElement;
+  let updater: UpdateDialog;
   let themes = $derived([
+    { value: 'system', label: i18n.t('settings.system') },
     { value: 'light', label: i18n.t('settings.light') },
     { value: 'dark', label: i18n.t('settings.dark') },
   ] as const);
@@ -42,7 +45,7 @@
         <div class="settings-row">
           <span class="settings-label"><SunMoon class="h-4 w-4" /> {i18n.t('settings.appearance')}</span>
           <GlassSegments label={i18n.t('settings.appearance')} options={themes}
-            value={store.theme} onChange={(next) => store.setTheme(next)} size="sm" />
+            value={store.themeMode} onChange={(next) => store.setTheme(next)} size="sm" />
         </div>
         <div class="settings-row">
           <span class="settings-label"><Languages class="h-4 w-4" /> {i18n.t('settings.language')}</span>
@@ -62,7 +65,16 @@
             </div>
           </div>
         {/if}
+        <div class="settings-row">
+          <span class="settings-label"><Download class="h-4 w-4" /> Lumen v{store.version}</span>
+          <button type="button" class="btn-ghost" onclick={() => updater.open()}>
+            <RefreshCw size={13} />
+            {i18n.t('updates.check')}
+          </button>
+        </div>
       </div>
     </section>
   {/if}
 </dialog>
+
+<UpdateDialog bind:this={updater} />

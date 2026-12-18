@@ -81,6 +81,7 @@
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        if (document.querySelector('.update-dialog[open]')) return;
         if (mobileNav.open) mobileNav.close();
         store.settingsOpen = false;
         store.commandOpen = !store.commandOpen;

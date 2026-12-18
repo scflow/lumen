@@ -467,7 +467,7 @@ html,
   max-height: calc(100dvh - 32px);
   border-radius: var(--radius-overlay);
   box-shadow: var(--shadow-modal);
-  overflow: clip;
+  overflow: hidden auto;
 }
 
 .settings-dialog[open] {
@@ -518,12 +518,6 @@ html,
   background: var(--surface-muted);
   min-height: 0;
   overflow: clip;
-}
-
-@media (max-height: 340px) {
-  .settings-dialog {
-    overflow: hidden auto;
-  }
 }
 
 .settings-row {

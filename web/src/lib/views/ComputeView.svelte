@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Cpu } from 'lucide-svelte';
   import SyncChart from '../components/SyncChart.svelte';
-  import { fmtBytes, fmtBytesPerSec, sevColor } from '../format';
+  import { fmtBytes, fmtBytesPerSec, fmtElapsed, sevColor } from '../format';
   import { i18n } from '../i18n.svelte';
   import GlassSegments from '../liquid-glass/GlassSegments.svelte';
   import GlassFilter from '../liquid-glass/GlassFilter.svelte';
@@ -11,12 +11,13 @@
   let hist = $derived(store.history);
   let ts = $derived(hist?.timestamps ?? []);
 
-  let procSort = $state<'cpu' | 'mem' | 'io'>('cpu');
+  let procSort = $state<'cpu' | 'mem' | 'io' | 'elapsed'>('cpu');
   let procSearch = $state('');
   let sortOptions = $derived([
     { value: 'cpu', label: 'CPU' },
     { value: 'mem', label: i18n.t('overview.memory') },
     { value: 'io', label: 'Disk I/O' },
+    { value: 'elapsed', label: i18n.t('process.elapsed') },
   ] as const);
 
   let sortedProcs = $derived.by(() => {
@@ -33,6 +34,7 @@
       : list.slice();
 
     filtered.sort((a, b) => {
+      if (procSort === 'elapsed') return (b.elapsed_s ?? -1) - (a.elapsed_s ?? -1);
       if (procSort === 'mem') return b.rss_bytes - a.rss_bytes;
       if (procSort === 'io') {
         const ai = (a.disk_read_b_s ?? 0) + (a.disk_write_b_s ?? 0);
@@ -198,6 +200,7 @@
                 <th>{i18n.lang === 'zh' ? '进程 / 命令' : 'Process / Command'}</th>
                 <th class="w-[80px]">PID</th>
                 <th class="w-[13%]">{i18n.lang === 'zh' ? '用户' : 'User'}</th>
+                <th class="w-[130px] text-right" aria-sort={procSort === 'elapsed' ? 'descending' : undefined}>{i18n.t('process.elapsed')}</th>
                 <th class="w-[90px] text-right" aria-sort={procSort === 'cpu' ? 'descending' : undefined}>CPU</th>
                 <th class="w-[150px] text-right" aria-sort={procSort === 'mem' ? 'descending' : undefined}>{rss}</th>
                 <th class="w-[180px] text-right" aria-sort={procSort === 'io' ? 'descending' : undefined}>{disk}</th>
@@ -214,6 +217,9 @@
                   </td>
                   <td class="text-[var(--ink-muted)]"><span class="pid-prefix">#</span>{p.pid}</td>
                   <td class="truncate" title={p.user}>{p.user}</td>
+                  <td class="mono whitespace-nowrap text-right" class:sorted={procSort === 'elapsed'} data-label={i18n.t('process.elapsed')}>
+                    {fmtElapsed(p.elapsed_s)}
+                  </td>
                   <td class="text-right" class:sorted={procSort === 'cpu'} data-label="CPU">{p.cpu_pct.toFixed(1)}%</td>
                   <td class="text-right" class:sorted={procSort === 'mem'} data-label={rss}>
                     {fmtBytes(p.rss_bytes)}
@@ -234,9 +240,6 @@
 
 <style>
   .resources {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) max(29%, 288px);
-    align-items: center;
     color: var(--ink-secondary);
     font-size: 12.5px;
   }
@@ -277,10 +280,9 @@
   }
 
   .memory {
-    gap: 15px;
-    align-self: stretch;
-    align-content: center;
-    border-inline-start: 1px solid var(--border);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 15px;
+    border-top: 1px solid var(--border);
   }
 
   .memory-label {
@@ -309,22 +311,13 @@
   .processes :is(strong, .sorted) { font-weight: 600; color: var(--ink); }
   .pid-prefix { display: none; }
 
-  @container workspace (max-width: 850px) {
-    .resources { grid-template-columns: minmax(0, 1fr); }
-    .memory { border-inline-start: 0; border-top: 1px solid var(--border); }
+  .memory:only-child { border: 0; }
+
+  @container workspace (max-width: 560px) {
+    .memory { grid-template-columns: minmax(0, 1fr); }
   }
 
-  @container workspace (min-width: 600px) and (max-width: 850px) {
-    .memory { grid-template-columns: 1fr 1fr; }
-  }
-
-  .memory:only-child {
-    grid-column: 1 / -1;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 248px), 1fr));
-    border: 0;
-  }
-
-  @container workspace (max-width: 760px) {
+  @container workspace (max-width: 900px) {
     .processes,
     .processes tbody { display: block; }
 
@@ -338,7 +331,7 @@
 
     .processes tbody tr {
       display: grid;
-      grid-template-columns: 0.75fr 1.15fr 1.2fr;
+      grid-template-columns: 1.1fr 0.7fr 1.15fr 1.2fr;
       align-items: baseline;
       gap: 8px;
       padding: 12px var(--panel-inset);
@@ -346,7 +339,7 @@
 
     .processes tbody tr + tr { border-top: 1px solid var(--border); }
     .processes tbody td { border: none; padding: 0; }
-    .processes td:first-child { grid-column: span 2; }
+    .processes td:first-child { grid-column: 1 / -2; }
     .processes td:nth-child(2) { text-align: right; }
     .processes td:nth-child(3) { grid-column: 1 / -1; margin-top: -6px; color: var(--ink-muted); }
     .pid-prefix { display: inline; }
@@ -361,6 +354,10 @@
   }
 
   @container workspace (max-width: 555px) {
+    .processes tbody tr { grid-template-columns: 1fr 1fr; }
+    .processes td:first-child { grid-column: 1 / -1; }
+    .processes td:nth-child(2) { grid-area: 2 / 2; }
+    .processes td:nth-child(3) { grid-area: 2 / 1; margin: 0; }
     .panel-search { order: 1; flex-basis: 100%; max-width: none; }
   }
 </style>

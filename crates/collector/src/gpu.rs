@@ -42,7 +42,7 @@ impl GpuCollector {
         }
     }
 
-    pub fn collect(&mut self, pid_names: &HashMap<u32, String>) -> Vec<GpuDevice> {
+    pub fn collect(&mut self, pid_info: &HashMap<u32, (String, Option<u64>)>) -> Vec<GpuDevice> {
         self.ensure_init();
         let Some(nvml) = &self.nvml else {
             return Vec::new();
@@ -112,16 +112,17 @@ impl GpuCollector {
             let mut processes: Vec<GpuProcess> = proc_map
                 .into_iter()
                 .filter_map(|(pid, (mb, kind))| {
-                    let name = pid_names
+                    let (name, elapsed_s) = pid_info
                         .get(&pid)
                         .cloned()
-                        .unwrap_or_else(|| format!("pid-{pid}"));
+                        .unwrap_or_else(|| (format!("pid-{pid}"), None));
                     // On Windows WDDM, filter zero-MB OS shell/UI noise while keeping real workloads.
                     if mb <= 0.0 && is_windows_shell_noise(&name) {
                         return None;
                     }
                     Some(GpuProcess {
                         pid,
+                        elapsed_s,
                         name,
                         container: detect_pid_container(pid),
                         kind: Some(kind.to_string()),

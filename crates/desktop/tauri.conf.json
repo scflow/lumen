@@ -1,7 +1,7 @@
 {
   "$schema": "../../web/node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lumen",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "dev.lumen.monitor",
   "mainBinaryName": "Lumen",
   "build": {
@@ -13,6 +13,14 @@
     "windows": [],
     "security": {
       "csp": null
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMxMkQ0RkVEMUI1MzNCOTUKUldTVk8xTWI3VTh0TWR4R1didkF5SGtQOFlnVVQ0TDhSNnRaNW9OVy9SU1VqYXROT0orbStGUS8K",
+      "endpoints": ["https://github.com/scflow/lumen/releases/latest/download/latest.json"],
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
     }
   },
   "bundle": {

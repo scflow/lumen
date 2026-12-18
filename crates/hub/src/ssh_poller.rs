@@ -116,9 +116,13 @@ for s in /sys/class/thermal/thermal_zone*/temp; do
 done
 
 echo "===PROCS==="
-ps -eo pid=,user:20=,pcpu=,pmem=,rss=,stat=,comm=,args= --sort=-pcpu 2>/dev/null | head -n 30
+list_procs() {
+  LC_ALL=C ps -eo pid=,user:20=,pcpu=,pmem=,rss=,stat=,etimes=,comm=,args= --sort="$1" 2>/dev/null ||
+    LC_ALL=C ps -eo pid=,user:20=,pcpu=,pmem=,rss=,stat=,comm=,args= --sort="$1" 2>/dev/null
+}
+list_procs -pcpu | head -n 30
 echo "---MEMPROCS---"
-ps -eo pid=,user:20=,pcpu=,pmem=,rss=,stat=,comm=,args= --sort=-rss 2>/dev/null | head -n 20
+list_procs -rss | head -n 20
 
 echo "===DF==="
 df -PTk 2>/dev/null | tail -n +2
@@ -208,6 +212,17 @@ def proc_name(pid):
     except Exception:
         return f"pid-{pid}"
 
+def proc_elapsed(pid):
+    try:
+        # The command in field 2 can include spaces and closing parentheses.
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            start_ticks = int(f.read().rsplit(b")", 1)[1].split()[19])
+        with open("/proc/uptime") as f:
+            uptime = float(f.read().split()[0])
+        return max(0, int(uptime - start_ticks / os.sysconf("SC_CLK_TCK")))
+    except (OSError, IndexError, ValueError, ZeroDivisionError):
+        return None
+
 def proc_container(pid):
     try:
         with open(f"/proc/{pid}/cgroup", "r") as f:
@@ -243,7 +258,7 @@ def get_procs(dev, fn_base, kind):
                 mb = 0.0 if mem_b == 0xFFFFFFFFFFFFFFFF else round(mem_b / 1048576.0, 1)
                 pid = int(arr[i].pid)
                 out.append({"pid": pid, "name": proc_name(pid), "container": proc_container(pid),
-                            "kind": kind, "used_vram_mb": mb})
+                            "kind": kind, "used_vram_mb": mb, "elapsed_s": proc_elapsed(pid)})
             return out
     return out
 
@@ -1251,9 +1266,7 @@ fn parse_ps_lines(text: &str, cores: u32) -> Vec<ProcessItem> {
         if trimmed.is_empty() || trimmed.starts_with("---") {
             continue;
         }
-        let parts: Vec<&str> = trimmed.splitn(8, char::is_whitespace).collect();
-        // Because splitn with whitespace splits on single spaces, parse tokens robustly:
-        let mut iter = trimmed.split_whitespace();
+        let mut iter = trimmed.split_whitespace().peekable();
         let Some(pid_s) = iter.next() else { continue };
         let Ok(pid) = pid_s.parse::<u32>() else { continue };
         let Some(user) = iter.next() else { continue };
@@ -1261,12 +1274,16 @@ fn parse_ps_lines(text: &str, cores: u32) -> Vec<ProcessItem> {
         let Ok(pmem) = iter.next().unwrap_or("0").parse::<f32>() else { continue };
         let Ok(rss_kb) = iter.next().unwrap_or("0").parse::<u64>() else { continue };
         let state = iter.next().unwrap_or("").to_string();
+        let elapsed_s = iter.peek().and_then(|s| s.parse::<u64>().ok());
+        if elapsed_s.is_some() {
+            iter.next();
+        }
         let name = iter.next().unwrap_or("").to_string();
         let cmd: String = iter.collect::<Vec<_>>().join(" ").chars().take(160).collect();
-        let _ = parts;
 
         by_pid.entry(pid).or_insert(ProcessItem {
             pid,
+            elapsed_s,
             user: user.to_string(),
             cmd: if cmd.is_empty() { name.clone() } else { cmd },
             name,
@@ -2006,6 +2023,25 @@ fn parse_human_bytes(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ps_elapsed_preserves_commands_and_handles_older_ps() {
+        let rows = parse_ps_lines(
+            "42 user 66.0 1.2 2048 Sl  90061 python python train.py\n\
+             ---MEMPROCS---\n\
+             42 user 66.0 1.2 2048 Sl  90062 python python train.py\n\
+             23 root 0.0 0.0 192 S 0 sh sh -c true\n\
+             17 root 0.1 0.1 1024 S sshd /usr/sbin/sshd -D",
+            4,
+        );
+        assert_eq!(rows.len(), 3);
+        let row = |pid| rows.iter().find(|p| p.pid == pid).unwrap();
+        assert_eq!(row(42).elapsed_s, Some(90061));
+        assert_eq!(row(42).cmd, "python train.py");
+        assert_eq!(row(23).elapsed_s, Some(0));
+        assert_eq!(row(17).elapsed_s, None);
+        assert_eq!(row(17).name, "sshd");
+    }
 
     #[test]
     fn ssh_target_parser_handles_ports_and_at_in_username() {

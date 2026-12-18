@@ -2,7 +2,7 @@
   import { HardDrive } from 'lucide-svelte';
   import Sparkline from '../components/Sparkline.svelte';
   import SyncChart from '../components/SyncChart.svelte';
-  import { fmtSpeed, sevColor } from '../format';
+  import { fmtElapsed, fmtSpeed, sevColor } from '../format';
   import { i18n } from '../i18n.svelte';
   import GlassSegments from '../liquid-glass/GlassSegments.svelte';
   import { store } from '../store.svelte';
@@ -30,7 +30,7 @@
     const rows = (store.snapshot?.processes ?? []).map((p) => {
       const read = p.disk_read_b_s;
       const write = p.disk_write_b_s;
-      return { name: p.name, pid: p.pid, read, write, total: (read ?? 0) + (write ?? 0) };
+      return { name: p.name, pid: p.pid, elapsed: p.elapsed_s, read, write, total: (read ?? 0) + (write ?? 0) };
     });
     return rows.sort((a, b) => (b[order] ?? -1) - (a[order] ?? -1));
   });
@@ -88,6 +88,7 @@
           <thead>
             <tr>
               <th>{i18n.lang === 'zh' ? '进程 / PID' : 'Process / PID'}</th>
+              <th class="text-right">{i18n.t('process.elapsed')}</th>
               <th class="text-right">{i18n.t('common.read')}</th>
               <th class="text-right">{i18n.t('common.write')}</th>
             </tr>
@@ -101,6 +102,7 @@
                     <span class="text-[12px] text-[var(--ink-muted)]">#{p.pid}</span>
                   </div>
                 </td>
+                <td class="mono text-right">{fmtElapsed(p.elapsed)}</td>
                 <td>{@render processRate(p.read, 'var(--chart-1)')}</td>
                 <td>{@render processRate(p.write, 'var(--chart-4)')}</td>
               </tr>
