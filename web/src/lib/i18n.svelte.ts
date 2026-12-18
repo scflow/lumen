@@ -11,15 +11,33 @@ const dict = {
     'nav.containers': '容器',
     'nav.hosts': '主机与告警',
     'sidebar.views': '视图',
+    'sidebar.navigation': '导航菜单',
+    'sidebar.toggle': '切换侧栏',
+    'window.minimize': '最小化',
+    'window.maximize': '最大化',
+    'window.restore': '还原',
+    'window.to_tray': '关闭到托盘，继续采集',
     'sidebar.nodes': '节点',
     'sidebar.add_host': '添加主机',
     'sidebar.search': '命令面板',
+    'settings.title': '设置',
+    'settings.appearance': '外观',
+    'settings.light': '浅色',
+    'settings.dark': '深色',
+    'settings.language': '界面语言',
+    'settings.zoom': '窗口缩放',
+    'settings.zoom_in': '放大',
+    'settings.zoom_out': '缩小',
+    'settings.zoom_reset': '恢复到 100%',
+    'common.close': '关闭',
+    'common.clear': '清除',
     'status.live': '已连接',
     'status.reconnecting': '重连中',
     'status.online': '在线',
     'status.offline': '离线',
     'status.waiting': '等待数据',
     'common.local': '本机',
+    'common.time_range': '时间范围',
     'common.cores': '核',
     'common.uptime': '运行',
     'common.load': '负载',
@@ -128,7 +146,8 @@ const dict = {
     'alerts.add': '添加规则',
     'alerts.none_rules': '尚未配置告警规则',
     'alerts.none_events': '运行平稳，暂无告警记录',
-    'cmd.placeholder': '跳转视图、切换主机、查看容器日志或切换深浅色…',
+    'cmd.placeholder': '搜索视图、主机或操作',
+    'cmd.empty': '没有匹配的结果',
     'cmd.group_view': '视图',
     'cmd.group_host': '节点',
     'cmd.group_range': '时间窗',
@@ -140,6 +159,11 @@ const dict = {
   },
   en: {
     'nav.overview': 'Overview',
+    'sidebar.toggle': 'Toggle sidebar',
+    'window.minimize': 'Minimize',
+    'window.maximize': 'Maximize',
+    'window.restore': 'Restore',
+    'window.to_tray': 'Close to tray and keep collecting',
     'nav.compute': 'CPU & Processes',
     'nav.storage': 'Storage & Disks',
     'nav.diskio': 'Disk I/O',
@@ -148,15 +172,28 @@ const dict = {
     'nav.containers': 'Containers',
     'nav.hosts': 'Hosts & Alerts',
     'sidebar.views': 'Views',
+    'sidebar.navigation': 'Navigation menu',
     'sidebar.nodes': 'Nodes',
     'sidebar.add_host': 'Add Host',
     'sidebar.search': 'Command',
+    'settings.title': 'Settings',
+    'settings.appearance': 'Appearance',
+    'settings.light': 'Light',
+    'settings.dark': 'Dark',
+    'settings.language': 'Interface language',
+    'settings.zoom': 'Window zoom',
+    'settings.zoom_in': 'Zoom in',
+    'settings.zoom_out': 'Zoom out',
+    'settings.zoom_reset': 'Reset to 100%',
+    'common.close': 'Close',
+    'common.clear': 'Clear',
     'status.live': 'Live',
     'status.reconnecting': 'Reconnecting',
     'status.online': 'Online',
     'status.offline': 'Offline',
     'status.waiting': 'Pending',
     'common.local': 'Local',
+    'common.time_range': 'Time range',
     'common.cores': 'cores',
     'common.uptime': 'Up',
     'common.load': 'Load',
@@ -265,7 +302,8 @@ const dict = {
     'alerts.add': 'Add Rule',
     'alerts.none_rules': 'No alert rules configured',
     'alerts.none_events': 'All clear — no recent alerts',
-    'cmd.placeholder': 'Jump to view, switch host, inspect container, toggle theme…',
+    'cmd.placeholder': 'Search views, hosts, or actions',
+    'cmd.empty': 'No matching results',
     'cmd.group_view': 'View',
     'cmd.group_host': 'Node',
     'cmd.group_range': 'Range',
@@ -282,6 +320,12 @@ export type I18nKey = keyof typeof dict.zh;
 class I18nStore {
   lang = $state<Lang>(this.loadInitial());
 
+  constructor() {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = this.lang === 'zh' ? 'zh-CN' : 'en';
+    }
+  }
+
   private loadInitial(): Lang {
     try {
       const saved = localStorage.getItem('lumen_lang');
@@ -291,7 +335,12 @@ class I18nStore {
   }
 
   toggle() {
-    this.lang = this.lang === 'zh' ? 'en' : 'zh';
+    this.setLanguage(this.lang === 'zh' ? 'en' : 'zh');
+  }
+
+  setLanguage(lang: Lang) {
+    this.lang = lang;
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
     try {
       localStorage.setItem('lumen_lang', this.lang);
     } catch {}

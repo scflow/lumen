@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { Search } from 'lucide-svelte';
+  import { Cpu } from 'lucide-svelte';
   import SyncChart from '../components/SyncChart.svelte';
   import { fmtBytes, fmtBytesPerSec, sevColor } from '../format';
   import { i18n } from '../i18n.svelte';
+  import GlassSegments from '../liquid-glass/GlassSegments.svelte';
+  import GlassFilter from '../liquid-glass/GlassFilter.svelte';
   import { store } from '../store.svelte';
 
   let snap = $derived(store.snapshot);
@@ -11,6 +13,11 @@
 
   let procSort = $state<'cpu' | 'mem' | 'io'>('cpu');
   let procSearch = $state('');
+  let sortOptions = $derived([
+    { value: 'cpu', label: 'CPU' },
+    { value: 'mem', label: i18n.t('overview.memory') },
+    { value: 'io', label: 'Disk I/O' },
+  ] as const);
 
   let sortedProcs = $derived.by(() => {
     const list = snap?.processes ?? [];
@@ -53,192 +60,166 @@
   });
 </script>
 
-<div class="space-y-4">
+<div class="view-stack">
   <SyncChart
     title={i18n.t('system.cpu_mem')}
-    subtitle={i18n.t('system.sync_hint')}
     timestamps={ts}
     yMax={100}
-    height={200}
+    height={210}
     series={[
       {
         label: i18n.t('overview.cpu'),
         data: hist?.cpu ?? [],
-        stroke: '#0071e3',
-        fill: 'rgba(0, 113, 227, 0.09)',
+        current: snap?.cpu.usage_pct,
+        stroke: 'var(--chart-1)',
+        fill: 'var(--chart-fill-1)',
         unit: '%',
       },
       {
         label: i18n.t('overview.memory'),
         data: hist?.mem_pct ?? [],
-        stroke: '#8e8e93',
-        fill: 'rgba(142, 142, 147, 0.07)',
+        current: snap?.memory.used_pct,
+        stroke: 'var(--chart-2)',
+        fill: 'var(--chart-fill-2)',
         unit: '%',
       },
     ]}
   />
 
   {#if snap}
-    <!-- Per-Core CPU & Memory Composition (htop header) -->
+    {@const cpu = snap.cpu}
+    {@const mem = snap.memory}
+    {@const cached = mem.cached_bytes + mem.buffers_bytes}
     <section class="card overflow-hidden">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
-        <div class="flex flex-wrap items-center gap-2">
-          <h3 class="text-[13.5px] font-semibold">
-            {i18n.lang === 'zh' ? '处理器核心与内存占用' : 'CPU Cores & Memory'}
-          </h3>
-          <span class="tag tag-neutral num">CPU {snap.cpu.usage_pct.toFixed(1)}%</span>
-          <span class="tag tag-neutral num">RAM {snap.memory.used_pct.toFixed(1)}%</span>
+      <div class="card-header">
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+          <Cpu size={16} class="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+          <h3 class="min-w-0 wrap-anywhere">{cpu.model || i18n.t('overview.cpu')}</h3>
+          <span class="num text-[12px] text-[var(--ink-muted)]">
+            {cpu.physical_cores ? `${cpu.physical_cores}C / ` : ''}{cpu.cores}T
+            {#if cpu.freq_mhz} · {(cpu.freq_mhz / 1000).toFixed(2)} GHz{/if}
+            {#if cpu.temp_c != null} · {cpu.temp_c.toFixed(0)}°C{/if}
+          </span>
         </div>
-        <div class="num flex items-center gap-3 text-xs text-[var(--ink-muted)]">
-          {#if snap.cpu.temp_c != null}<span>{snap.cpu.temp_c.toFixed(0)}°C</span>{/if}
-          {#if snap.cpu.load1 != null}
-            <span class="mono">
-              Load {snap.cpu.load1.toFixed(2)} / {(snap.cpu.load5 ?? 0).toFixed(2)} / {(snap.cpu.load15 ?? 0).toFixed(2)}
-            </span>
-          {/if}
-        </div>
+        {#if cpu.load1 != null}
+          <span class="num text-[12px] text-[var(--ink-muted)]">
+            {i18n.t('common.load')} {cpu.load1.toFixed(2)} / {cpu.load5?.toFixed(2) ?? '—'} / {cpu.load15?.toFixed(2) ?? '—'}
+          </span>
+        {/if}
       </div>
 
-      {#if snap.cpu.per_core.length > 0}
-        <div class="border-b border-[var(--border)] px-5 py-4">
-          <div class="mb-2.5 flex items-center justify-between text-xs text-[var(--ink-muted)]">
-            <span>{snap.cpu.model}</span>
-            <span class="num">
-              {snap.cpu.physical_cores ? `${snap.cpu.physical_cores}C / ` : ''}{snap.cpu.per_core.length}T
-              {#if snap.cpu.freq_mhz} · {(snap.cpu.freq_mhz / 1000).toFixed(2)} GHz{/if}
-            </span>
-          </div>
-          <div class="grid grid-cols-2 gap-x-4 gap-y-1.5 sm:grid-cols-4 lg:grid-cols-8">
-            {#each snap.cpu.per_core as pct, idx}
-              <div class="flex items-center gap-2 text-[11px]">
-                <span class="mono w-6 text-[var(--ink-muted)]">C{idx}</span>
-                <div class="h-[6px] flex-1 overflow-hidden rounded-full bg-[var(--surface-hover)]">
+      <div class="resources num">
+        {#if cpu.per_core.length}
+          <ul class="cores" aria-label={i18n.lang === 'zh' ? '各核心占用率' : 'Per-core usage'}>
+            {#each cpu.per_core as pct, idx}
+              <li>
+                <span class="text-[var(--ink-muted)]">C{idx}</span>
+                <div class="meter" aria-hidden="true">
                   <div
-                    class="h-full rounded-full transition-all duration-300"
-                    style="width:{Math.min(100, pct)}%;background:{pct >= 85
-                      ? 'var(--crit)'
-                      : pct >= 55
-                        ? 'var(--warn)'
-                        : 'var(--accent)'}"
+                    style:background={pct >= 85 ? 'var(--crit-dot)' : pct >= 55 ? 'var(--warn-dot)' : 'var(--chart-1)'}
+                    style:transform={`scaleX(${Math.min(100, pct) / 100})`}
                   ></div>
                 </div>
-                <span class="num mono w-8 text-right text-[var(--ink-secondary)]">
-                  {pct.toFixed(0)}%
-                </span>
-              </div>
+                <span class="text-right">{pct.toFixed(0)}%</span>
+              </li>
             {/each}
-          </div>
-        </div>
-      {/if}
+          </ul>
+        {/if}
 
-      <div class="grid grid-cols-1 gap-4 px-5 py-4 md:grid-cols-2">
-        <div>
-          <div class="num mb-1.5 flex items-center justify-between text-xs">
-            <span class="font-medium text-[var(--ink)]">{i18n.t('overview.memory')}</span>
-            <span class="text-[var(--ink-secondary)]">
-              {i18n.lang === 'zh' ? '活跃' : 'Used'} {fmtBytes(snap.memory.used_bytes)}
-              {#if snap.memory.cached_bytes + snap.memory.buffers_bytes > 0}
-                · {i18n.lang === 'zh' ? '缓存' : 'Cache'} {fmtBytes(snap.memory.cached_bytes + snap.memory.buffers_bytes)}
+        <div class="memory">
+          <div>
+            <div class="memory-label">
+              <strong>{i18n.t('overview.memory')}</strong>
+              <span>{fmtBytes(mem.used_bytes)} / {fmtBytes(mem.total_bytes)}</span>
+            </div>
+            <div class="meter">
+              <div style="width:{memBars.used}%;background:{memBars.used >= 72 ? sevColor(memBars.used) : 'var(--chart-2)'}"></div>
+              {#if memBars.cache > 0}
+                <div style="width:{memBars.cache}%;background:var(--chart-2);opacity:0.45"></div>
               {/if}
-              · {i18n.t('common.total')} {fmtBytes(snap.memory.total_bytes)}
-            </span>
+            </div>
+            <div class="mt-1.5 flex flex-wrap justify-between gap-x-2 text-[12px] text-[var(--ink-muted)]">
+              {#if cached > 0}<span>{i18n.lang === 'zh' ? '缓存' : 'Cache'} {fmtBytes(cached)}</span>{/if}
+              <span>{i18n.t('common.free')} {fmtBytes(mem.available_bytes)}</span>
+            </div>
           </div>
-          <div class="flex h-[8px] overflow-hidden rounded-full bg-[var(--surface-hover)]">
-            <div
-              class="h-full transition-all duration-500"
-              style="width:{Math.min(100, memBars.used)}%;background:{sevColor(memBars.used)}"
-            ></div>
-            {#if memBars.cache > 0.3}
-              <div
-                class="h-full transition-all duration-500"
-                style="width:{memBars.cache}%;background:var(--chart-2);opacity:0.45"
-              ></div>
-            {/if}
-          </div>
-        </div>
 
-        <div>
-          <div class="num mb-1.5 flex items-center justify-between text-xs">
-            <span class="font-medium text-[var(--ink)]">Swap</span>
-            <span class="text-[var(--ink-secondary)]">
-              {snap.memory.swap_total_bytes > 0
-                ? `${fmtBytes(snap.memory.swap_used_bytes)} / ${fmtBytes(snap.memory.swap_total_bytes)} (${memBars.swap.toFixed(0)}%)`
-                : i18n.lang === 'zh' ? '未启用' : 'Disabled'}
-            </span>
-          </div>
-          <div class="h-[8px] overflow-hidden rounded-full bg-[var(--surface-hover)]">
-            <div
-              class="h-full rounded-full transition-all duration-500"
-              style="width:{Math.min(100, memBars.swap)}%;background:var(--warn)"
-            ></div>
+          <div>
+            <div class="memory-label">
+              <strong>Swap</strong>
+              <span>
+                {mem.swap_total_bytes > 0
+                  ? `${fmtBytes(mem.swap_used_bytes)} / ${fmtBytes(mem.swap_total_bytes)} (${memBars.swap.toFixed(0)}%)`
+                  : i18n.lang === 'zh' ? '未启用' : 'Disabled'}
+              </span>
+            </div>
+            {#if mem.swap_total_bytes > 0}
+              <div class="meter">
+                <div style="width:{memBars.swap}%;background:var(--warn-dot)"></div>
+              </div>
+            {/if}
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Sortable htop Process Table -->
     <section class="card overflow-hidden">
-      <div class="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border)] px-5 py-3">
-        <div class="flex items-center gap-3">
-          <h3 class="text-[13.5px] font-semibold">
-            {i18n.lang === 'zh' ? '实时进程列表' : 'Active Processes'}
-          </h3>
-          <div class="relative">
-            <Search class="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[var(--ink-muted)]" />
-            <input
-              bind:value={procSearch}
-              placeholder={i18n.lang === 'zh' ? '过滤 PID / 用户 / 命令…' : 'Filter PID, user, command…'}
-              class="field w-56 !py-1 !pl-8 !text-xs"
-            />
-          </div>
+      <div class="card-header">
+        <div class="mr-auto flex items-center gap-2">
+          <h3>{i18n.lang === 'zh' ? '活跃进程' : 'Active Processes'}</h3>
+          <span class="tag tag-neutral num">{sortedProcs.length}</span>
         </div>
-        <div class="seg-track">
-          <button type="button" class="seg-btn" data-active={procSort === 'cpu'} onclick={() => (procSort = 'cpu')}>
-            CPU
-          </button>
-          <button type="button" class="seg-btn" data-active={procSort === 'mem'} onclick={() => (procSort = 'mem')}>
-            {i18n.t('overview.memory')}
-          </button>
-          <button type="button" class="seg-btn" data-active={procSort === 'io'} onclick={() => (procSort = 'io')}>
-            Disk I/O
-          </button>
+        <div class="panel-search">
+          <GlassFilter
+            bind:value={procSearch}
+            placeholder={i18n.lang === 'zh' ? '搜索 PID、用户或命令…' : 'Search PID, user or command…'}
+            label={i18n.lang === 'zh' ? '过滤进程' : 'Filter processes'}
+          />
         </div>
+        <GlassSegments label={i18n.lang === 'zh' ? '进程排序' : 'Sort processes'}
+          options={sortOptions} value={procSort} onChange={(next) => (procSort = next)} size="sm" />
       </div>
 
-      {#if sortedProcs.length === 0}
-        <p class="px-5 py-8 text-center text-xs text-[var(--ink-muted)]">
-          {i18n.lang === 'zh' ? '暂无匹配进程' : 'No matching processes'}
+      {#if !sortedProcs.length}
+        <p class="px-5 py-8 text-center text-[13px] text-[var(--ink-muted)]">
+          {#if snap.processes.length}
+            {i18n.t('cmd.empty')}
+          {:else}
+            {i18n.lang === 'zh' ? '当前节点未上报进程' : 'No processes reported by this host'}
+          {/if}
         </p>
       {:else}
+        {@const rss = i18n.lang === 'zh' ? '常驻内存' : 'RSS'}
+        {@const disk = i18n.lang === 'zh' ? '磁盘读 / 写' : 'Disk R / W'}
         <div class="max-h-[520px] overflow-auto">
-          <table class="w-full border-collapse text-left text-xs">
+          <table class="tbl num processes">
             <thead class="sticky top-0 bg-[var(--surface-muted)]">
-              <tr class="border-b border-[var(--border)] text-[11px] font-medium text-[var(--ink-muted)]">
-                <th class="px-5 py-2.5">PID</th>
-                <th class="px-3 py-2.5">{i18n.lang === 'zh' ? '用户' : 'User'}</th>
-                <th class="px-3 py-2.5">{i18n.lang === 'zh' ? '进程 / 命令' : 'Command'}</th>
-                <th class="px-3 py-2.5 text-right">CPU %</th>
-                <th class="px-3 py-2.5 text-right">{i18n.lang === 'zh' ? '常驻内存' : 'RSS'}</th>
-                <th class="px-5 py-2.5 text-right">Disk R / W</th>
+              <tr>
+                <th>{i18n.lang === 'zh' ? '进程 / 命令' : 'Process / Command'}</th>
+                <th class="w-[80px]">PID</th>
+                <th class="w-[13%]">{i18n.lang === 'zh' ? '用户' : 'User'}</th>
+                <th class="w-[90px] text-right" aria-sort={procSort === 'cpu' ? 'descending' : undefined}>CPU</th>
+                <th class="w-[150px] text-right" aria-sort={procSort === 'mem' ? 'descending' : undefined}>{rss}</th>
+                <th class="w-[180px] text-right" aria-sort={procSort === 'io' ? 'descending' : undefined}>{disk}</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-[var(--border)]">
+            <tbody>
               {#each sortedProcs as p (p.pid)}
-                <tr class="hover:bg-[var(--surface-muted)]">
-                  <td class="mono px-5 py-2 text-[11px] text-[var(--ink-muted)]">{p.pid}</td>
-                  <td class="px-3 py-2 text-[11.5px] text-[var(--ink-secondary)]">{p.user}</td>
-                  <td class="max-w-[420px] truncate px-3 py-2">
-                    <span class="font-medium text-[var(--ink)]">{p.name}</span>
+                <tr>
+                  <td class="truncate" title={p.cmd || p.name}>
+                    <strong class="font-semibold">{p.name}</strong>
                     {#if p.cmd && p.cmd !== p.name}
-                      <span class="mono ml-1.5 text-[11px] text-[var(--ink-muted)]">{p.cmd}</span>
+                      <span class="mono ml-1.5 text-[12px] text-[var(--ink-muted)]">{p.cmd}</span>
                     {/if}
                   </td>
-                  <td class="num px-3 py-2 text-right font-semibold">{p.cpu_pct.toFixed(1)}%</td>
-                  <td class="num px-3 py-2 text-right text-[var(--ink-secondary)]">
+                  <td class="text-[var(--ink-muted)]"><span class="pid-prefix">#</span>{p.pid}</td>
+                  <td class="truncate" title={p.user}>{p.user}</td>
+                  <td class="text-right" class:sorted={procSort === 'cpu'} data-label="CPU">{p.cpu_pct.toFixed(1)}%</td>
+                  <td class="text-right" class:sorted={procSort === 'mem'} data-label={rss}>
                     {fmtBytes(p.rss_bytes)}
-                    <span class="ml-1 text-[10.5px] text-[var(--ink-muted)]">({p.mem_pct.toFixed(1)}%)</span>
+                    <span class="text-[12px] text-[var(--ink-muted)]">({p.mem_pct.toFixed(1)}%)</span>
                   </td>
-                  <td class="num mono px-5 py-2 text-right text-[11px] text-[var(--ink-muted)]">
+                  <td class="text-right" class:sorted={procSort === 'io'} data-label={disk}>
                     {fmtBytesPerSec(p.disk_read_b_s)} / {fmtBytesPerSec(p.disk_write_b_s)}
                   </td>
                 </tr>
@@ -250,3 +231,136 @@
     </section>
   {/if}
 </div>
+
+<style>
+  .resources {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max(29%, 288px);
+    align-items: center;
+    color: var(--ink-secondary);
+    font-size: 12.5px;
+  }
+
+  .cores,
+  .memory {
+    display: grid;
+    gap: 8px 18px;
+    padding: 16px var(--panel-inset);
+  }
+
+  .cores {
+    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+    max-height: 250px;
+    overflow: auto;
+  }
+
+  .cores li {
+    display: grid;
+    grid-template-columns: 3.5ch 1fr 4.7ch;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .meter {
+    display: flex;
+    height: 6px;
+    border-radius: 6px;
+    background: var(--surface-hover);
+    overflow: hidden;
+  }
+
+  .cores .meter div {
+    width: 100%;
+    transform-origin: left;
+    transition: transform 210ms var(--ease-out);
+  }
+
+  .memory {
+    gap: 15px;
+    align-self: stretch;
+    align-content: center;
+    border-inline-start: 1px solid var(--border);
+  }
+
+  .memory-label {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 8px;
+  }
+
+  .memory-label strong {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .memory .meter { margin-top: 7px; }
+
+  .processes {
+    table-layout: fixed;
+    color: var(--ink-secondary);
+  }
+
+  .processes th[aria-sort] { color: var(--accent); }
+  .processes th[aria-sort]::after { content: ' ↓'; }
+  .processes :is(strong, .sorted) { font-weight: 600; color: var(--ink); }
+  .pid-prefix { display: none; }
+
+  @container workspace (max-width: 850px) {
+    .resources { grid-template-columns: minmax(0, 1fr); }
+    .memory { border-inline-start: 0; border-top: 1px solid var(--border); }
+  }
+
+  @container workspace (min-width: 600px) and (max-width: 850px) {
+    .memory { grid-template-columns: 1fr 1fr; }
+  }
+
+  .memory:only-child {
+    grid-column: 1 / -1;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 248px), 1fr));
+    border: 0;
+  }
+
+  @container workspace (max-width: 760px) {
+    .processes,
+    .processes tbody { display: block; }
+
+    .processes thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+
+    .processes tbody tr {
+      display: grid;
+      grid-template-columns: 0.75fr 1.15fr 1.2fr;
+      align-items: baseline;
+      gap: 8px;
+      padding: 12px var(--panel-inset);
+    }
+
+    .processes tbody tr + tr { border-top: 1px solid var(--border); }
+    .processes tbody td { border: none; padding: 0; }
+    .processes td:first-child { grid-column: span 2; }
+    .processes td:nth-child(2) { text-align: right; }
+    .processes td:nth-child(3) { grid-column: 1 / -1; margin-top: -6px; color: var(--ink-muted); }
+    .pid-prefix { display: inline; }
+    .processes td[data-label] { text-align: start; overflow-wrap: anywhere; }
+    .processes td[data-label]::before {
+      content: attr(data-label);
+      display: block;
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--ink-muted);
+    }
+  }
+
+  @container workspace (max-width: 555px) {
+    .panel-search { order: 1; flex-basis: 100%; max-width: none; }
+  }
+</style>

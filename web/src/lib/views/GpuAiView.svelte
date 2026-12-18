@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { Cpu, Eye, EyeOff } from 'lucide-svelte';
+  import { Activity, ChevronRight, Cpu, Eye, EyeOff, MemoryStick, Thermometer, Zap } from 'lucide-svelte';
   import GpuDetailDrawer from '../components/GpuDetailDrawer.svelte';
   import MiniMetricSpark from '../components/MiniMetricSpark.svelte';
   import StackedAreaChart from '../components/StackedAreaChart.svelte';
   import SyncChart from '../components/SyncChart.svelte';
   import { fmtVram, gpuServiceLabel } from '../format';
   import { i18n } from '../i18n.svelte';
+  import GlassSegments from '../liquid-glass/GlassSegments.svelte';
+  import GlassSelect from '../liquid-glass/GlassSelect.svelte';
   import { store } from '../store.svelte';
   import type { GpuDevice } from '../types';
 
@@ -49,6 +51,14 @@
   let inspectedGpuIndex = $state<number | null>(null);
   let procGpuFilter = $state<string>('all');
   let hideWddmZero = $state(true);
+  let cardOptions = $derived([
+    { value: 'by_gpu', label: i18n.lang === 'zh' ? '按显卡' : 'By GPU' },
+    { value: 'by_metric', label: i18n.lang === 'zh' ? '按指标' : 'By metric' },
+  ] as const);
+  let gpuOptions = $derived([
+    { value: 'all', label: i18n.t('containers.all') },
+    ...gpus.map((gpu) => ({ value: String(gpu.index), label: `GPU ${gpu.index}` })),
+  ]);
 
   $effect(() => {
     // Reset drawer/filter when switching host if selected GPU index no longer exists
@@ -62,21 +72,23 @@
 
   // ── Host-level GPU Overview Aggregates ───────────────────────────────────
 
-  let hostTitle = $derived(
-    store.hostId === 'local'
-      ? (snap?.hostname ?? i18n.t('common.local'))
-      : (store.currentHostSummary?.name ?? store.hostId),
-  );
+  function mean(samples: (number | null)[]) {
+    const values = samples.filter((value): value is number => value != null);
+    return values.length ? values.reduce((sum, v) => sum + v, 0) / values.length : null;
+  }
+
+  // The Hub's aggregate gpu_util is the maximum, not the mean shown here.
+  let meanUtilHistory = $derived.by(() => {
+    const devices = Object.values(hist?.gpu_series ?? {});
+    return ts.map((_, i) => mean(devices.map(gpu => gpu.util_pct[i] ?? null)));
+  });
 
   let overview = $derived.by(() => {
     const count = gpus.length;
     if (count === 0) return null;
 
-    const avgUtil =
-      gpus.reduce((s, g) => s + (g.util_pct ?? 0), 0) / count;
-    const busyCount = gpus.filter(
-      (g) => (g.util_pct ?? 0) >= 10 || (g.vram_total_mb > 0 && g.vram_used_mb / g.vram_total_mb >= 0.08),
-    ).length;
+    const avgUtil = mean(gpus.map((g) => g.util_pct));
+    const busyCount = gpus.filter(g => gpuState(g) === 'busy').length;
 
     const totVramUsedMb = gpus.reduce((s, g) => s + g.vram_used_mb, 0);
     const totVramCapMb = gpus.reduce((s, g) => s + g.vram_total_mb, 0);
@@ -131,7 +143,7 @@
       totVramUsedGb: totVramUsedMb / 1024,
       totVramCapGb: totVramCapMb / 1024,
       vramPct,
-      totPowerW,
+      totPowerW: gpus.some(g => g.power_w != null) ? totPowerW : null,
       totLimitW,
       powerPct,
       maxTemp,
@@ -169,15 +181,6 @@
     return { maxTemp, maxPower, maxClock };
   });
 
-  // Responsive grid columns tuned to actual GPU count (2 -> 2col, 3/6 -> 3col, 4/8 -> 4col)
-  let cardGridClass = $derived.by(() => {
-    const n = gpus.length;
-    if (n <= 1) return 'grid-cols-1 max-w-[480px]';
-    if (n === 2) return 'grid-cols-1 md:grid-cols-2';
-    if (n === 3 || n === 6) return 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3';
-    return 'grid-cols-1 md:grid-cols-2 xl:grid-cols-4';
-  });
-
   function gpuState(g: GpuDevice): 'throttled' | 'busy' | 'idle' {
     if (g.throttle_reasons.length > 0) return 'throttled';
     if ((g.util_pct ?? 0) >= 10) return 'busy';
@@ -185,27 +188,27 @@
   }
 
   function sparkColor(metric: 'util' | 'vram' | 'temp' | 'power' | 'clock' | 'fan', val: number | null, limit?: number | null): string {
-    if (val == null) return 'var(--ok)';
+    if (val == null) return 'var(--ink-muted)';
     if (metric === 'temp') {
       if (val >= 82) return 'var(--crit)';
       if (val >= 72) return 'var(--warn)';
-      return 'var(--ok)';
+      return 'var(--chart-4)';
     }
     if (metric === 'util') {
       if (val >= 85) return 'var(--warn)';
-      return 'var(--ok)';
+      return 'var(--chart-1)';
     }
     if (metric === 'vram') {
       if (val >= 90) return 'var(--crit)';
       if (val >= 75) return 'var(--warn)';
-      return 'var(--ok)';
+      return 'var(--chart-2)';
     }
     if (metric === 'power' && limit && limit > 0) {
       const ratio = (val / limit) * 100;
       if (ratio >= 92) return 'var(--warn)';
-      return 'var(--ok)';
+      return 'var(--chart-3)';
     }
-    return 'var(--ok)';
+    return 'var(--chart-3)';
   }
 
   function cardWorkloads(g: GpuDevice) {
@@ -298,267 +301,85 @@
   );
 </script>
 
-<div class="space-y-4">
+<div class="view-stack">
   {#if !snap || !overview}
-    <div class="card p-8 text-center text-sm text-[var(--ink-muted)]">
-      {i18n.t('overview.no_gpu')}
+    <div class="card flex min-h-56 flex-col items-center justify-center gap-3 p-6 text-center text-[var(--ink-muted)]">
+      <Cpu size={32} strokeWidth={1.4} />
+      {i18n.t(snap ? 'overview.no_gpu' : 'common.collecting')}
     </div>
   {:else}
-    <!-- 1. Top Host GPU Overview Hero Card (4 Sparkline KPIs + Telemetry Pills) -->
     <section class="card overflow-hidden">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
-        <div class="flex flex-wrap items-center gap-2">
-          <Cpu class="h-4 w-4 text-[var(--ink-muted)]" />
-          <h2 class="text-[13.5px] font-semibold text-[var(--ink)]">
-            {i18n.lang === 'zh' ? `${hostTitle} 的 GPU` : `${hostTitle} GPUs`}
-          </h2>
-          <span class="text-xs text-[var(--ink-muted)]">· {overview.modelLabel}</span>
-        </div>
-        <div class="flex flex-wrap items-center gap-2 text-[11px] text-[var(--ink-muted)]">
-          {#if overview.driver}
-            <span class="tag tag-neutral mono">NVML {overview.driver}</span>
-          {/if}
-          {#if overview.pcie}
-            <span class="tag tag-neutral mono">PCIe {overview.pcie}</span>
-          {/if}
-          <span>
-            {i18n.lang === 'zh'
-              ? `时间窗 ${store.range} · 实时采样`
-              : `Window ${store.range} · Live`}
-          </span>
+      <div class="card-header">
+        <h2 class="min-w-0 [overflow-wrap:anywhere]">{overview.modelLabel}</h2>
+        <div class="num flex flex-wrap items-center gap-4 text-xs text-[var(--ink-muted)]">
+          {#if overview.driver}<span>NVML {overview.driver}</span>{/if}
+          {#if overview.pcie}<span>PCIe {overview.pcie}</span>{/if}
         </div>
       </div>
 
-      <div class="p-4">
-        <!-- 4 Hero KPI Sparkline Cards -->
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <!-- KPI 1: GPU Utilization -->
-          <div class="rounded-[10px] border border-[var(--border)] bg-[var(--surface-muted)] px-4 py-3">
-            <div class="flex items-baseline justify-between">
-              <span class="num text-[22px] font-semibold tracking-tight text-[var(--ink)]">
-                {overview.avgUtil.toFixed(0)}%
-              </span>
-              <span class="text-[11px] text-[var(--ink-muted)]">
-                {i18n.lang === 'zh' ? '平均利用率' : 'Avg Util'}
-              </span>
-            </div>
-            <div class="mt-2">
-              <MiniMetricSpark
-                data={hist?.gpu_util ?? []}
-                yMin={0}
-                yMax={100}
-                stroke="var(--ink-secondary)"
-                fillOpacity={0.07}
-                height={26}
-              />
-            </div>
-            <div class="mt-1.5 text-[11.5px] text-[var(--ink-muted)]">
-              {i18n.lang === 'zh'
-                ? `${overview.count} 张卡中有 ${overview.busyCount} 张忙碌`
-                : `${overview.busyCount} of ${overview.count} active`}
-            </div>
-          </div>
-
-          <!-- KPI 2: VRAM In Use -->
-          <div class="rounded-[10px] border border-[var(--border)] bg-[var(--surface-muted)] px-4 py-3">
-            <div class="flex items-baseline justify-between gap-2">
-              <span class="num text-[22px] font-semibold tracking-tight text-[var(--ink)]">
-                {overview.totVramUsedGb.toFixed(1)} GB
-              </span>
-              <span class="num mono text-[11px] text-[var(--ink-muted)]">
-                / {overview.totVramCapGb.toFixed(0)} GB
-              </span>
-            </div>
-            <div class="mt-2">
-              <MiniMetricSpark
-                data={hist?.vram_used_gb ?? []}
-                yMin={0}
-                yMax={Math.max(1, overview.totVramCapGb)}
-                stroke="var(--ink-secondary)"
-                fillOpacity={0.07}
-                height={26}
-              />
-            </div>
-            <div class="mt-1.5 flex items-center justify-between text-[11.5px] text-[var(--ink-muted)]">
-              <span>{i18n.lang === 'zh' ? 'VRAM 使用中' : 'VRAM in use'}</span>
-              <span class="num">{overview.vramPct.toFixed(0)}% {i18n.lang === 'zh' ? '已用' : 'used'}</span>
-            </div>
-          </div>
-
-          <!-- KPI 3: Power Draw -->
-          <div class="rounded-[10px] border border-[var(--border)] bg-[var(--surface-muted)] px-4 py-3">
-            <div class="flex items-baseline justify-between gap-2">
-              <span class="num text-[22px] font-semibold tracking-tight text-[var(--ink)]">
-                {overview.totPowerW.toFixed(0)} W
-              </span>
-              {#if overview.totLimitW > 0}
-                <span class="num mono text-[11px] text-[var(--ink-muted)]">
-                  / {overview.totLimitW.toFixed(0)} W
-                </span>
-              {/if}
-            </div>
-            <div class="mt-2">
-              <MiniMetricSpark
-                data={hist?.gpu_power ?? []}
-                yMin={0}
-                yMax={Math.max(100, overview.totLimitW)}
-                stroke="var(--ink-secondary)"
-                fillOpacity={0.07}
-                height={26}
-              />
-            </div>
-            <div class="mt-1.5 flex items-center justify-between text-[11.5px] text-[var(--ink-muted)]">
-              <span>{i18n.t('gpu.power')}</span>
-              <span class="num">
-                {overview.totLimitW > 0
-                  ? i18n.lang === 'zh'
-                    ? `上限的 ${overview.powerPct.toFixed(0)}%`
-                    : `${overview.powerPct.toFixed(0)}% of cap`
-                  : '—'}
-              </span>
-            </div>
-          </div>
-
-          <!-- KPI 4: Hottest GPU -->
-          <div class="rounded-[10px] border border-[var(--border)] bg-[var(--surface-muted)] px-4 py-3">
-            <div class="flex items-baseline justify-between">
-              <span
-                class="num text-[22px] font-semibold tracking-tight"
-                style="color:{overview.maxTemp != null && overview.maxTemp >= 82
-                  ? 'var(--crit)'
-                  : overview.maxTemp != null && overview.maxTemp >= 74
-                    ? 'var(--warn)'
-                    : 'var(--ink)'}"
-              >
-                {overview.maxTemp != null ? `${overview.maxTemp.toFixed(0)} °C` : '—'}
-              </span>
-              <span class="text-[11px] text-[var(--ink-muted)]">
-                {i18n.lang === 'zh' ? '最热显卡' : 'Hottest GPU'}
-              </span>
-            </div>
-            <div class="mt-2">
-              <MiniMetricSpark
-                data={hist?.gpu_temp ?? []}
-                yMin={20}
-                yMax={sharedScales.maxTemp}
-                stroke={overview.maxTemp != null && overview.maxTemp >= 82
-                  ? 'var(--crit)'
-                  : overview.maxTemp != null && overview.maxTemp >= 74
-                    ? 'var(--warn)'
-                    : 'var(--ink-secondary)'}
-                fillOpacity={0.07}
-                height={26}
-              />
-            </div>
-            <div class="mt-1.5 text-[11.5px] text-[var(--ink-muted)]">
-              {#if overview.throttledCount > 0}
-                <span class="text-[var(--crit)]">
-                  {i18n.lang === 'zh'
-                    ? `${overview.throttledCount} 张卡触发降频`
-                    : `${overview.throttledCount} GPU(s) throttled`}
-                </span>
-              {:else if overview.hotCount > 0}
-                <span class="text-[var(--warn)]">
-                  {i18n.lang === 'zh'
-                    ? `${overview.hotCount} 张卡 ≥ 80°C`
-                    : `${overview.hotCount} GPU(s) ≥ 80°C`}
-                </span>
-              {:else}
-                {i18n.lang === 'zh' ? '所有显卡低于阈值' : 'All cards within thermal limits'}
-              {/if}
-            </div>
+      <div class="readout-grid">
+        <div class="readout" style="--metric-color:var(--chart-1)">
+          <div class="metric-label"><Activity size={16} />{i18n.lang === 'zh' ? '平均利用率' : 'Mean utilization'}</div>
+          <div class="metric-value">{overview.avgUtil?.toFixed(0) ?? '—'}<small>%</small></div>
+          <MiniMetricSpark data={meanUtilHistory} stroke="var(--chart-1)" fillOpacity={0.26} height={40} />
+          <div class="metric-caption">
+            {i18n.lang === 'zh' ? `${overview.count} 张显卡中 ${overview.busyCount} 张忙碌` : `${overview.busyCount} of ${overview.count} GPUs busy`}
           </div>
         </div>
-
-        <!-- Secondary Telemetry Pills -->
-        <div class="num mt-3 flex flex-wrap gap-2">
-          <div class="whitespace-nowrap rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-            <div class="text-xs font-semibold text-[var(--ink)]">
-              {overview.avgMemUtil != null ? `${overview.avgMemUtil.toFixed(0)}%` : '—'}
-            </div>
-            <div class="text-[10.5px] text-[var(--ink-muted)]">
-              {i18n.lang === 'zh' ? '显存带宽利用率' : 'Mem Controller'}
-            </div>
+        <div class="readout" style="--metric-color:var(--chart-2)">
+          <div class="metric-label"><MemoryStick size={16} />{i18n.lang === 'zh' ? '已用显存' : 'VRAM in use'}</div>
+          <div class="metric-value">{overview.totVramUsedGb.toFixed(1)}<small>GB</small></div>
+          <MiniMetricSpark data={hist?.vram_used_gb ?? []} yMax={overview.totVramCapGb}
+            stroke="var(--chart-2)" fillOpacity={0.24} height={40} />
+          <div class="metric-caption">
+            {i18n.t('common.total')} {overview.totVramCapGb.toFixed(0)} GB · {overview.vramPct.toFixed(0)}%
           </div>
-          <div class="whitespace-nowrap rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-            <div class="text-xs font-semibold text-[var(--ink)]">
-              {overview.maxClock != null ? `${overview.maxClock} MHz` : '—'}
-            </div>
-            <div class="text-[10.5px] text-[var(--ink-muted)]">
-              {i18n.lang === 'zh' ? '峰值核心频率' : 'Peak Core Clock'}
-            </div>
+        </div>
+        <div class="readout" style="--metric-color:var(--chart-3)">
+          <div class="metric-label"><Zap size={16} />{i18n.lang === 'zh' ? '总功耗' : 'Total power'}</div>
+          <div class="metric-value">{overview.totPowerW?.toFixed(0) ?? '—'}<small>W</small></div>
+          <MiniMetricSpark data={hist?.gpu_power ?? []} yMax={Math.max(100, overview.totLimitW)}
+            stroke="var(--chart-3)" fillOpacity={0.25} height={40} />
+          <div class="metric-caption">
+            {#if overview.totLimitW > 0 && overview.totPowerW != null}
+              {i18n.lang === 'zh' ? '上限' : 'Limit'} {overview.totLimitW.toFixed(0)} W · {overview.powerPct.toFixed(0)}%
+            {:else}—{/if}
           </div>
-          <div class="whitespace-nowrap rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-            <div class="text-xs font-semibold text-[var(--ink)]">
-              {overview.maxMemClock != null ? `${overview.maxMemClock} MHz` : '—'}
-            </div>
-            <div class="text-[10.5px] text-[var(--ink-muted)]">
-              {i18n.lang === 'zh' ? '显存频率' : 'Memory Clock'}
-            </div>
-          </div>
-          <div class="whitespace-nowrap rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-            <div class="text-xs font-semibold text-[var(--ink)]">
-              {overview.totPowerW.toFixed(0)}{overview.totLimitW > 0 ? ` / ${overview.totLimitW.toFixed(0)}` : ''} W
-            </div>
-            <div class="text-[10.5px] text-[var(--ink-muted)]">
-              {i18n.lang === 'zh' ? '总功耗' : 'Total Power'}
-            </div>
-          </div>
-          <div class="whitespace-nowrap rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-            <div class="mono text-xs font-semibold text-[var(--ink)]">
-              {overview.bestPstate ?? '—'}
-            </div>
-            <div class="text-[10.5px] text-[var(--ink-muted)]">
-              {i18n.lang === 'zh' ? '性能状态' : 'Perf State'}
-            </div>
-          </div>
-          <div class="whitespace-nowrap rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-            <div class="text-xs font-semibold text-[var(--ink)]">
-              {visibleAllProcs.length}
-            </div>
-            <div class="text-[10.5px] text-[var(--ink-muted)]">
-              {i18n.lang === 'zh' ? '活跃显存进程' : 'Active Workloads'}
-            </div>
+        </div>
+        <div class="readout" style="--metric-color:var(--chart-4)">
+          <div class="metric-label"><Thermometer size={16} />{i18n.lang === 'zh' ? '最高温度' : 'Peak temperature'}</div>
+          <div class="metric-value" class:hot={overview.hotCount > 0}>{overview.maxTemp?.toFixed(0) ?? '—'}<small>°C</small></div>
+          <MiniMetricSpark data={hist?.gpu_temp ?? []} yMin={20} yMax={sharedScales.maxTemp}
+            stroke={overview.hotCount ? 'var(--crit)' : 'var(--chart-4)'} fillOpacity={0.24} height={40} />
+          <div class="metric-caption" class:hot={overview.throttledCount > 0 || overview.hotCount > 0}>
+            {#if overview.throttledCount}
+              {i18n.lang === 'zh' ? `${overview.throttledCount} 张显卡降频` : `${overview.throttledCount} throttled`}
+            {:else if overview.maxTemp == null}—
+            {:else if overview.hotCount}
+              {i18n.lang === 'zh' ? `${overview.hotCount} 张显卡 ≥ 80 °C` : `${overview.hotCount} GPUs ≥ 80 °C`}
+            {:else}
+              {i18n.lang === 'zh' ? '未检测到降频' : 'No throttling'}
+            {/if}
           </div>
         </div>
       </div>
+      <dl class="gpu-specs num">
+        <div><dt>{i18n.lang === 'zh' ? '显存带宽利用率' : 'Memory controller'}</dt><dd>{overview.avgMemUtil != null ? `${overview.avgMemUtil.toFixed(0)}%` : '—'}</dd></div>
+        <div><dt>{i18n.lang === 'zh' ? '峰值核心频率' : 'Peak core clock'}</dt><dd>{overview.maxClock != null ? `${overview.maxClock} MHz` : '—'}</dd></div>
+        <div><dt>{i18n.lang === 'zh' ? '显存频率' : 'Memory clock'}</dt><dd>{overview.maxMemClock != null ? `${overview.maxMemClock} MHz` : '—'}</dd></div>
+        <div><dt>{i18n.lang === 'zh' ? '性能状态' : 'Performance state'}</dt><dd>{overview.bestPstate ?? '—'}</dd></div>
+        <div><dt>{i18n.t('gpu.processes')}</dt><dd>{gpus.reduce((n, g) => n + g.processes.length, 0)}</dd></div>
+      </dl>
     </section>
 
-    <!-- 2. Per-GPU Small-Multiples Section ([按显卡] / [按指标]) -->
-    <section class="card overflow-hidden">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
-        <div class="flex items-center gap-3">
-          <h3 class="text-[13.5px] font-semibold text-[var(--ink)]">
-            {i18n.lang === 'zh' ? '各 GPU' : 'Per-GPU Telemetry'}
-          </h3>
-          <div class="seg-track">
-            <button
-              type="button"
-              class="seg-btn"
-              data-active={cardMode === 'by_gpu'}
-              onclick={() => (cardMode = 'by_gpu')}
-            >
-              {i18n.lang === 'zh' ? '按显卡' : 'By GPU'}
-            </button>
-            <button
-              type="button"
-              class="seg-btn"
-              data-active={cardMode === 'by_metric'}
-              onclick={() => (cardMode = 'by_metric')}
-            >
-              {i18n.lang === 'zh' ? '按指标' : 'By Metric'}
-            </button>
-          </div>
-        </div>
-
-        <span class="text-[11px] text-[var(--ink-muted)]">
-          {i18n.lang === 'zh' ? '点击任意单卡查看完整图表与进程明细' : 'Click any card to open full single-GPU inspector'}
-        </span>
+    <section>
+      <div class="gpu-group-title">
+        <h3>{i18n.lang === 'zh' ? '显卡监控' : 'GPU telemetry'}</h3>
+        <GlassSegments label={i18n.lang === 'zh' ? '显卡视图' : 'GPU layout'} options={cardOptions}
+          value={cardMode} onChange={(next) => (cardMode = next)} size="sm" />
       </div>
-
-      <div class="p-4">
-        {#if cardMode === 'by_gpu'}
-          <div class={`grid gap-3 ${cardGridClass}`}>
+      {#if cardMode === 'by_gpu'}
+          <div class="gpu-grid">
             {#each gpus as g}
               {@const gs = hist?.gpu_series?.[String(g.index)]}
               {@const state = gpuState(g)}
@@ -572,49 +393,30 @@
               <button
                 type="button"
                 onclick={() => (inspectedGpuIndex = g.index)}
-                class="group flex w-full cursor-pointer flex-col rounded-[10px] border border-[var(--border)] bg-[var(--surface)] p-3.5 text-left transition hover:border-[var(--accent)] hover:shadow-sm"
+                class="card card-clickable group gpu-device"
+                title={i18n.lang === 'zh' ? `查看 GPU ${g.index} 详情` : `Inspect GPU ${g.index}`}
               >
-                <!-- Card Header -->
-                <div class="flex items-start justify-between gap-2">
-                  <div class="min-w-0">
-                    <div class="flex items-baseline gap-1.5">
-                      <span class="mono text-[13px] font-semibold text-[var(--ink)]">
-                        GPU {g.index}
-                      </span>
-                      <span class="truncate text-[11.5px] text-[var(--ink-muted)]" title={g.name}>
-                        {g.name}
-                      </span>
-                    </div>
-                    <div class="num mono mt-0.5 text-[11px] text-[var(--ink-muted)]">
-                      {(g.util_pct ?? 0).toFixed(0)}% · {g.power_w != null ? `${g.power_w.toFixed(0)} W` : '—'}{#if g.power_limit_w}/{g.power_limit_w.toFixed(0)}{/if} · {g.temp_c != null ? `${g.temp_c.toFixed(0)}°C` : '—'}
-                    </div>
-                  </div>
-                  {#if state === 'throttled'}
-                    <span class="tag tag-crit shrink-0">
-                      {i18n.lang === 'zh' ? '降频' : 'Throttled'}
-                    </span>
-                  {:else if state === 'busy'}
-                    <span class="tag tag-ok shrink-0">
-                      {i18n.lang === 'zh' ? '忙碌' : 'Busy'}
-                    </span>
-                  {:else}
-                    <span class="shrink-0 text-[11px] text-[var(--ink-muted)]">
-                      {i18n.lang === 'zh' ? '空闲' : 'Idle'}
-                    </span>
-                  {/if}
+                <div class="flex items-center gap-2.5">
+                  <span class="shrink-0 text-[15px] font-semibold">GPU {g.index}</span>
+                  <span class="truncate text-[12.5px] text-[var(--ink-muted)]" title={g.name}>{g.name}</span>
+                  <span class="ml-auto shrink-0 text-xs" class:hot={state === 'throttled'}
+                    style:color={state === 'busy' ? 'var(--ok)' : state === 'idle' ? 'var(--ink-muted)' : undefined}>
+                    {state === 'throttled' ? (i18n.lang === 'zh' ? '降频' : 'Throttled') :
+                      state === 'busy' ? (i18n.lang === 'zh' ? '忙碌' : 'Busy') : (i18n.lang === 'zh' ? '空闲' : 'Idle')}
+                  </span>
+                  <ChevronRight size={15} class="shrink-0 text-[var(--ink-muted)] group-hover:text-[var(--accent)]" />
                 </div>
-
                 <!-- 6 Aligned Small-Multiples Rows (shared scales across all GPUs) -->
-                <div class="mt-3 space-y-1.5">
+                <div class="sensor-grid">
                   <!-- Row 1: Utilization -->
-                  <div class="grid grid-cols-[44px_1fr_54px] items-center gap-2 text-[11px]">
+                  <div class="sensor">
                     <span class="text-[var(--ink-muted)]">{i18n.lang === 'zh' ? '利用率' : 'Util'}</span>
                     <MiniMetricSpark
                       data={gs?.util_pct ?? (g.util_pct != null ? [g.util_pct] : [])}
                       yMin={0}
                       yMax={100}
                       stroke={sparkColor('util', g.util_pct)}
-                      height={16}
+                      height={21}
                     />
                     <span class="num mono text-right font-medium text-[var(--ink)]">
                       {g.util_pct != null ? `${g.util_pct.toFixed(0)}%` : '—'}
@@ -623,7 +425,7 @@
 
                   <!-- Row 2: VRAM % -->
                   <div
-                    class="grid grid-cols-[44px_1fr_54px] items-center gap-2 text-[11px]"
+                    class="sensor"
                     title={`${fmtVram(g.vram_used_mb)} / ${fmtVram(g.vram_total_mb)}`}
                   >
                     <span class="text-[var(--ink-muted)]">VRAM</span>
@@ -632,7 +434,7 @@
                       yMin={0}
                       yMax={100}
                       stroke={sparkColor('vram', vramPct)}
-                      height={16}
+                      height={21}
                     />
                     <span class="num mono text-right font-medium text-[var(--ink)]">
                       {vramPct.toFixed(0)}%
@@ -640,7 +442,7 @@
                   </div>
 
                   <!-- Row 3: Temp (with throttle shading) -->
-                  <div class="grid grid-cols-[44px_1fr_54px] items-center gap-2 text-[11px]">
+                  <div class="sensor">
                     <span class="text-[var(--ink-muted)]">{i18n.t('gpu.temp')}</span>
                     <MiniMetricSpark
                       data={gs?.temp_c ?? (g.temp_c != null ? [g.temp_c] : [])}
@@ -648,7 +450,7 @@
                       yMin={20}
                       yMax={sharedScales.maxTemp}
                       stroke={sparkColor('temp', g.temp_c)}
-                      height={16}
+                      height={21}
                     />
                     <span class="num mono text-right font-medium text-[var(--ink)]">
                       {g.temp_c != null ? `${g.temp_c.toFixed(0)}°` : '—'}
@@ -656,14 +458,14 @@
                   </div>
 
                   <!-- Row 4: Fan -->
-                  <div class="grid grid-cols-[44px_1fr_54px] items-center gap-2 text-[11px]">
+                  <div class="sensor">
                     <span class="text-[var(--ink-muted)]">{i18n.t('gpu.fan')}</span>
                     <MiniMetricSpark
                       data={gs?.fan_pct ?? (g.fan_pct != null ? [g.fan_pct] : [])}
                       yMin={0}
                       yMax={100}
-                      stroke="var(--ok)"
-                      height={16}
+                      stroke="var(--chart-6)"
+                      height={21}
                       reported={hasFan}
                       unreportedLabel={i18n.lang === 'zh' ? '未报告' : 'n/a'}
                     />
@@ -673,14 +475,14 @@
                   </div>
 
                   <!-- Row 5: Power -->
-                  <div class="grid grid-cols-[44px_1fr_54px] items-center gap-2 text-[11px]">
+                  <div class="sensor">
                     <span class="text-[var(--ink-muted)]">{i18n.t('gpu.power')}</span>
                     <MiniMetricSpark
                       data={gs?.power_w ?? (g.power_w != null ? [g.power_w] : [])}
                       yMin={0}
                       yMax={sharedScales.maxPower}
                       stroke={sparkColor('power', g.power_w, g.power_limit_w)}
-                      height={16}
+                      height={21}
                     />
                     <span class="num mono text-right font-medium text-[var(--ink)]">
                       {g.power_w != null ? `${g.power_w.toFixed(0)}W` : '—'}
@@ -688,23 +490,23 @@
                   </div>
 
                   <!-- Row 6: Core Clock -->
-                  <div class="grid grid-cols-[44px_1fr_54px] items-center gap-2 text-[11px]">
+                  <div class="sensor">
                     <span class="text-[var(--ink-muted)]">{i18n.lang === 'zh' ? '频率' : 'Clock'}</span>
                     <MiniMetricSpark
                       data={gs?.clock_mhz ?? (g.clock_mhz != null ? [g.clock_mhz] : [])}
                       yMin={0}
                       yMax={sharedScales.maxClock}
-                      stroke="var(--ok)"
-                      height={16}
+                      stroke="var(--chart-5)"
+                      height={21}
                     />
                     <span class="num mono text-right font-medium text-[var(--ink)]">
-                      {g.clock_mhz != null ? `${g.clock_mhz}M` : '—'}
+                      {g.clock_mhz != null ? `${g.clock_mhz} MHz` : '—'}
                     </span>
                   </div>
                 </div>
 
                 <!-- Compact Dominant Workload Footer (keeps all cards identical height) -->
-                <div class="mt-3 border-t border-[var(--border)] pt-2.5">
+                <div class="mt-4 border-t border-[var(--border)] pt-3">
                   {#if wl.top}
                     {@const sharePct =
                       g.vram_total_mb > 0 ? Math.min(100, (wl.top.mb / g.vram_total_mb) * 100) : 0}
@@ -747,14 +549,9 @@
             {/each}
           </div>
 
-          <p class="mt-3 text-[11px] text-[var(--ink-muted)]">
-            {i18n.lang === 'zh'
-              ? '每张卡一个面板，行顺序相同、每项指标采用相同刻度 — 因此更高的曲线确实意味着更热或更忙的卡。红色底纹表示降频，点击卡片查看单卡完整图表。'
-              : 'One panel per GPU with identical row order and shared Y-axis scale — visually higher curves genuinely mean hotter or busier cards. Click any card for full interactive charts.'}
-          </p>
         {:else}
           <!-- Mode B: By Metric (all GPUs overlaid per metric with synced crosshair) -->
-          <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div class="panel-grid">
             <SyncChart
               title={i18n.lang === 'zh' ? '各卡核心利用率对比 (%)' : 'Utilization by GPU (%)'}
               timestamps={ts}
@@ -804,7 +601,7 @@
                 unit: ' W',
               }))}
             />
-            <div class="lg:col-span-2">
+            <div class="col-span-full">
               <SyncChart
                 title={i18n.lang === 'zh' ? '各卡核心频率对比 (MHz)' : 'Core Clock by GPU (MHz)'}
                 timestamps={ts}
@@ -819,22 +616,18 @@
               />
             </div>
           </div>
-        {/if}
-      </div>
+      {/if}
     </section>
 
     <!-- 3. All GPUs Combined: Stacked Per-GPU VRAM + Hottest GPU Temp Overlay -->
     <StackedAreaChart
-      title={i18n.lang === 'zh' ? '所有显卡合计' : 'All GPUs Combined'}
-      subtitle={i18n.lang === 'zh'
-        ? '按单卡堆叠的显存与整机容量对比，并叠加最热显卡温度。温度取各卡最大值而非平均值 — 平均值会掩盖正在过热的卡。'
-        : 'Stacked per-GPU VRAM against total capacity, overlaid with hottest GPU temperature (max across cards, never averaged).'}
+      title={i18n.lang === 'zh' ? '显存与最高温度' : 'VRAM and peak temperature'}
       timestamps={ts}
       items={stackedGpuItems}
       overlay={{
         label: i18n.lang === 'zh' ? '最热显卡 (°C)' : 'Hottest GPU (°C)',
         data: hist?.gpu_temp ?? [],
-        stroke: '#dc2626',
+        stroke: 'var(--crit)',
         unit: '°C',
       }}
       capacityValue={Number(overview.totVramCapGb.toFixed(1))}
@@ -848,10 +641,7 @@
 
     <!-- 4. VRAM by Service / Container Over Time -->
     <StackedAreaChart
-      title={i18n.lang === 'zh' ? '各服务 VRAM 随时间变化' : 'VRAM by Service Over Time'}
-      subtitle={i18n.lang === 'zh'
-        ? '所选时间窗内，此主机上各容器或宿主机进程占用显存的堆叠图（点击图例可隐藏/隔离单项）。'
-        : 'Stacked VRAM consumption per container or host process across the selected window.'}
+      title={i18n.lang === 'zh' ? '各服务显存占用' : 'VRAM by service'}
       timestamps={ts}
       items={stackedServiceItems}
       capacityValue={Number(overview.totVramCapGb.toFixed(1))}
@@ -862,31 +652,18 @@
 
     <!-- 5. Unified Active GPU Processes Table -->
     <section class="card overflow-hidden">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
+      <div class="card-header">
         <div class="flex flex-wrap items-center gap-3">
           <h3 class="text-[13.5px] font-semibold text-[var(--ink)]">
             {i18n.t('gpu.processes')} ({visibleAllProcs.length})
           </h3>
-          {#if gpus.length > 1}
-            <div class="seg-track">
-              <button
-                type="button"
-                class="seg-btn !px-2 !text-[11px]"
-                data-active={procGpuFilter === 'all'}
-                onclick={() => (procGpuFilter = 'all')}
-              >
-                {i18n.t('containers.all')}
-              </button>
-              {#each gpus as g}
-                <button
-                  type="button"
-                  class="seg-btn mono !px-2 !text-[11px]"
-                  data-active={procGpuFilter === String(g.index)}
-                  onclick={() => (procGpuFilter = String(g.index))}
-                >
-                  GPU {g.index}
-                </button>
-              {/each}
+          {#if gpus.length > 1 && gpus.length <= 3}
+            <GlassSegments label={i18n.lang === 'zh' ? '筛选显卡' : 'Filter GPUs'} options={gpuOptions}
+              value={procGpuFilter} onChange={(next) => (procGpuFilter = next)} size="sm" />
+          {:else if gpus.length > 3}
+            <div class="w-32">
+              <GlassSelect label={i18n.lang === 'zh' ? '筛选显卡' : 'Filter GPUs'} options={gpuOptions}
+                value={procGpuFilter} onChange={(next) => (procGpuFilter = next)} labelHidden />
             </div>
           {/if}
         </div>
@@ -982,3 +759,61 @@
   onClose={() => (inspectedGpuIndex = null)}
   onSelectGpu={(idx) => (inspectedGpuIndex = idx)}
 />
+
+<style>
+  .hot { color: var(--crit); }
+  .gpu-specs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px clamp(18px, 2.4vw, 42px);
+    border-top: 1px solid var(--border);
+    padding: 14px var(--panel-inset);
+    font-size: 12px;
+  }
+  .gpu-specs div { display: flex; align-items: baseline; gap: 8px; }
+  .gpu-specs dt { color: var(--ink-muted); }
+  .gpu-specs dd { font-weight: 550; }
+  .gpu-group-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 2px 12px;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .gpu-grid {
+    display: grid;
+    gap: var(--app-gutter);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
+  }
+  .gpu-device {
+    display: flex;
+    flex-direction: column;
+    text-align: left;
+    padding: 16px var(--panel-inset);
+    container: device / inline-size;
+  }
+  .gpu-device:hover { border-color: color-mix(in srgb, var(--accent) 58%, var(--border)); }
+  .sensor-grid {
+    display: grid;
+    gap: 8px 40px;
+    margin-block: 18px auto;
+  }
+  .sensor {
+    display: grid;
+    grid-template-columns: 50px 1fr 76px;
+    gap: 10px;
+    align-items: center;
+    font-size: 12px;
+  }
+  .sensor span:last-child { font-weight: 550; font-family: inherit; font-size: 13px; }
+  @container device (min-width: 42rem) {
+    .sensor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @container workspace (max-width: 58rem) {
+    .gpu-specs { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); }
+    .gpu-specs div { flex-direction: column; gap: 2px; }
+  }
+</style>

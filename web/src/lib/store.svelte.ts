@@ -1,3 +1,4 @@
+import { isTauri } from '@tauri-apps/api/core';
 import { gpuServiceLabel } from './format';
 import type {
   AiServerConfig,
@@ -44,7 +45,9 @@ class LumenStore {
   alertEvents = $state<AlertEvent[]>([]);
 
   commandOpen = $state<boolean>(false);
+  settingsOpen = $state<boolean>(false);
   addHostOpen = $state<boolean>(false);
+  addHostOrigin: DOMRect | undefined;
   addHostTab = $state<'config' | 'ssh' | 'agent'>('config');
   logContainer = $state<ContainerItem | null>(null);
 
@@ -52,7 +55,8 @@ class LumenStore {
   zoom = $state<number>(1.0);
   zoomToastVisible = $state<boolean>(false);
 
-  openAddHost(tab: 'config' | 'ssh' | 'agent' = 'config') {
+  openAddHost(tab: 'config' | 'ssh' | 'agent' = 'config', trigger?: HTMLElement) {
+    this.addHostOrigin = trigger?.getBoundingClientRect();
     this.addHostTab = tab;
     this.addHostOpen = true;
   }
@@ -62,6 +66,8 @@ class LumenStore {
   private reconnectTimer: number | null = null;
   private histTimer: number | null = null;
   private zoomToastTimer: number | null = null;
+  private savedTheme = false;
+  private pendingWindowTheme: Promise<void> | null = null;
 
   snapshot = $derived<HostSnapshot | null>(this.snapshots[this.hostId] ?? null);
   currentHostSummary = $derived<HostSummary | null>(
@@ -87,6 +93,7 @@ class LumenStore {
       const savedTheme = localStorage.getItem('lumen_theme') as ThemeMode | null;
       if (savedTheme === 'light' || savedTheme === 'dark') {
         this.theme = savedTheme;
+        this.savedTheme = true;
       } else if (window.matchMedia('(prefers-color-scheme: light)').matches) {
         this.theme = 'light';
       }
@@ -110,11 +117,30 @@ class LumenStore {
   }
 
   toggleTheme() {
-    this.theme = this.theme === 'dark' ? 'light' : 'dark';
+    this.setTheme(this.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  setTheme(theme: ThemeMode) {
+    this.theme = theme;
+    this.savedTheme = true;
     try {
       localStorage.setItem('lumen_theme', this.theme);
     } catch {}
     this.applyTheme();
+    this.syncWindowTheme();
+  }
+
+  private syncWindowTheme() {
+    if (!this.desktopZoomSupported || this.pendingWindowTheme) return;
+    const theme = this.theme;
+    this.pendingWindowTheme = fetch('/api/v1/desktop/theme', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ theme }),
+    }).then(() => {}).catch(() => {}).finally(() => {
+      this.pendingWindowTheme = null;
+      if (this.theme !== theme) this.syncWindowTheme();
+    });
   }
 
   setTab(tab: TabId) {
@@ -172,14 +198,21 @@ class LumenStore {
   }
 
   async fetchDesktopZoom() {
+    // A browser can visit the desktop Hub too. Leave browser zoom and theme local.
+    if (!isTauri()) return;
     try {
       const r = await fetch('/api/v1/desktop/zoom');
       if (!r.ok) return;
-      const j = (await r.json()) as { supported?: boolean; factor?: number };
+      const j = (await r.json()) as { supported?: boolean; factor?: number; theme?: ThemeMode };
       this.desktopZoomSupported = Boolean(j.supported);
       if (typeof j.factor === 'number' && Number.isFinite(j.factor)) {
         this.zoom = j.factor;
       }
+      if (j.supported && !this.savedTheme && (j.theme === 'light' || j.theme === 'dark')) {
+        this.theme = j.theme;
+        this.applyTheme();
+      }
+      if (this.theme !== j.theme) this.syncWindowTheme();
     } catch {}
   }
 

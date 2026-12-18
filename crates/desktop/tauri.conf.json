@@ -34,6 +34,8 @@
       "nsis": {
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
         "installMode": "currentUser",
         "startMenuFolder": "Lumen"
       },

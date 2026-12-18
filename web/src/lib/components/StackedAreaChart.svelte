@@ -1,5 +1,7 @@
 <script lang="ts">
   import uPlot from 'uplot';
+  import { untrack } from 'svelte';
+  import { chartColor, timeTicks } from '../format';
   import { i18n } from '../i18n.svelte';
   import { store } from '../store.svelte';
 
@@ -127,7 +129,7 @@
 
   // Structural signature so 2s SSE data ticks use plot.setData() without tearing down uPlot
   let structSig = $derived(
-    `${store.theme}|${i18n.lang}|${visibleItems.map((v) => `${v.key}:${v.color}`).join(',')}|${Boolean(overlay && showOverlay)}|${capacityValue ?? ''}|${capacityLabel}`,
+    `${visibleItems.map((v) => `${v.key}:${v.label}:${v.color}`).join(',')}|${overlay && showOverlay ? `${overlay.label}:${overlay.stroke}:${overlay.unit}` : ''}`,
   );
 
   $effect(() => {
@@ -135,9 +137,9 @@
     const theme = store.theme;
     const lang = i18n.lang;
     const el = hostEl;
-    const vis = visibleItems;
-    const hasOv = Boolean(overlay && showOverlay);
-    const ov = overlay;
+    const vis = untrack(() => visibleItems);
+    const ov = untrack(() => showOverlay ? overlay : null);
+    const hasOv = Boolean(ov);
     const capVal = capacityValue;
     const capLbl = capacityLabel;
     if (!el) return;
@@ -177,7 +179,7 @@
       uSeries.push({
         label: ov.label,
         scale: 'y2',
-        stroke: ov.stroke,
+        stroke: chartColor(styles, ov.stroke),
         width: 1.6,
         dash: [4, 3],
         points: { show: false },
@@ -188,14 +190,18 @@
     const uAxes: uPlot.Axis[] = [
       {
         stroke: axisColor,
-        grid: { stroke: gridColor, width: 1 },
-        ticks: { stroke: gridColor, width: 1 },
+        grid: { show: false },
+        ticks: { show: false },
+        gap: 10,
+        size: 34,
+        space: 85,
+        values: (_u, vals) => timeTicks(vals),
         font: '11px -apple-system, BlinkMacSystemFont, sans-serif',
       },
       {
         scale: 'y',
         stroke: axisColor,
-        grid: { stroke: gridColor, width: 1 },
+        grid: { stroke: gridColor, width: 1, dash: [4, 4] },
         ticks: { show: false },
         size: 52,
         font: '11px ui-monospace, SF Mono, monospace',
@@ -247,7 +253,7 @@
     }
 
     const opts: uPlot.Options = {
-      width: Math.max(280, el.clientWidth),
+      width: Math.max(120, el.clientWidth),
       height,
       padding: [10, hasOv ? 8 : 12, 0, 0],
       legend: { show: false },
@@ -310,11 +316,11 @@
     };
 
     plot?.destroy();
-    plot = new uPlot(opts, computed.aligned, el);
+    plot = new uPlot(opts, untrack(() => computed.aligned), el);
 
     const ro = new ResizeObserver((entries) => {
       const w = Math.floor(entries[0]?.contentRect.width ?? 0);
-      if (w > 140 && plot) {
+      if (w >= 120 && plot && w !== plot.width) {
         plot.setSize({ width: w, height });
       }
     });
@@ -360,7 +366,7 @@
 </script>
 
 <section class="card overflow-hidden">
-  <div class="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
+  <div class="card-header">
     <div>
       <h3 class="text-[13.5px] font-semibold text-[var(--ink)]">{title}</h3>
       {#if subtitle}
@@ -369,14 +375,14 @@
     </div>
 
     <!-- Interactive Legend -->
-    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px]">
+    <div class="chart-legend">
       {#each items as item}
         {@const muted = Boolean(hiddenKeys[item.key])}
         <button
           type="button"
           onclick={() => toggleKey(item.key)}
-          class="inline-flex cursor-pointer items-center gap-1.5 transition"
-          style="opacity:{muted ? 0.35 : 1};text-decoration:{muted ? 'line-through' : 'none'}"
+          class="chart-key"
+          aria-pressed={!muted}
           title={item.label}
         >
           <span
@@ -391,8 +397,8 @@
         <button
           type="button"
           onclick={() => (showOverlay = !showOverlay)}
-          class="inline-flex cursor-pointer items-center gap-1.5 transition"
-          style="opacity:{showOverlay ? 1 : 0.35}"
+          class="chart-key"
+          aria-pressed={showOverlay}
         >
           <span
             class="inline-block h-0 w-3.5 border-t-2 border-dashed"
@@ -404,7 +410,7 @@
     </div>
   </div>
 
-  <div class="relative px-4 pt-3 pb-4">
+  <div class="chart-body relative">
     {#if timestamps.length < 2 || items.length === 0}
       <div class="flex items-center justify-center text-xs text-[var(--ink-muted)]" style="height:{height}px">
         {items.length === 0

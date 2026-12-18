@@ -4,25 +4,28 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use lumen_hub::{start_hub, DesktopZoomHandler, EmbeddedHub, HubConfig};
+use lumen_hub::{start_hub, DesktopTheme, DesktopWindowHandler, EmbeddedHub, HubConfig};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tracing::{error, info, warn};
 
 const MIN_ZOOM: f64 = 0.5;
 const MAX_ZOOM: f64 = 2.0;
 
-struct DesktopZoomController {
+struct DesktopWindowController {
     app: AppHandle,
     zoom_file: PathBuf,
+    theme_file: PathBuf,
     factor: Mutex<f64>,
+    theme: Mutex<Option<DesktopTheme>>,
 }
 
-impl DesktopZoomController {
+impl DesktopWindowController {
     fn new(app: AppHandle, data_dir: &Path) -> Self {
         let zoom_file = data_dir.join("ui_zoom.txt");
         let saved = std::fs::read_to_string(&zoom_file)
@@ -31,10 +34,20 @@ impl DesktopZoomController {
             .filter(|v| v.is_finite())
             .map(|v| (v.clamp(MIN_ZOOM, MAX_ZOOM) * 100.0).round() / 100.0)
             .unwrap_or(1.0);
+        let theme_file = data_dir.join("ui_theme.txt");
+        let theme = std::fs::read_to_string(&theme_file)
+            .ok()
+            .and_then(|value| match value.trim() {
+                "light" => Some(DesktopTheme::Light),
+                "dark" => Some(DesktopTheme::Dark),
+                _ => None,
+            });
         Self {
             app,
             zoom_file,
+            theme_file,
             factor: Mutex::new(saved),
+            theme: Mutex::new(theme),
         }
     }
 
@@ -48,7 +61,22 @@ impl DesktopZoomController {
     }
 }
 
-impl DesktopZoomHandler for DesktopZoomController {
+fn native_theme(theme: DesktopTheme) -> Theme {
+    match theme {
+        DesktopTheme::Light => Theme::Light,
+        DesktopTheme::Dark => Theme::Dark,
+    }
+}
+
+// Match --bg while WebView2 is starting or resizing.
+fn window_background(theme: DesktopTheme) -> tauri::window::Color {
+    match theme {
+        DesktopTheme::Light => tauri::window::Color(0xf3, 0xf5, 0xf9, 255),
+        DesktopTheme::Dark => tauri::window::Color(0x14, 0x17, 0x1d, 255),
+    }
+}
+
+impl DesktopWindowHandler for DesktopWindowController {
     fn get_zoom(&self) -> f64 {
         *self.factor.lock().expect("zoom lock")
     }
@@ -65,13 +93,47 @@ impl DesktopZoomHandler for DesktopZoomController {
         let _ = std::fs::write(&self.zoom_file, format!("{clamped:.2}"));
         Ok(clamped)
     }
+
+    fn get_theme(&self) -> Option<DesktopTheme> {
+        *self.theme.lock().expect("theme lock")
+    }
+
+    fn set_theme(&self, theme: DesktopTheme) -> Result<(), String> {
+        let mut current = self.theme.lock().expect("theme lock");
+        if *current == Some(theme) {
+            return Ok(());
+        }
+        let window = self.app.get_webview_window("main").ok_or("Desktop window unavailable")?;
+        window.set_theme(Some(native_theme(theme))).map_err(|err| err.to_string())?;
+        if let Err(err) = window.set_background_color(Some(window_background(theme))) {
+            warn!(%err, "Failed to update window background");
+        }
+        *current = Some(theme);
+        let label = match theme {
+            DesktopTheme::Light => "light",
+            DesktopTheme::Dark => "dark",
+        };
+        if let Err(err) = std::fs::write(&self.theme_file, label) {
+            warn!(%err, "Failed to persist window theme");
+        }
+        Ok(())
+    }
 }
 
 struct HubState {
     hub: Mutex<Option<EmbeddedHub>>,
     url: String,
     data_dir: PathBuf,
-    zoom: Arc<DesktopZoomController>,
+    window: Arc<DesktopWindowController>,
+}
+
+impl HubState {
+    fn take_for_shutdown(&self) -> Option<EmbeddedHub> {
+        let hub = self.hub.lock().ok()?.take()?;
+        // Stop scheduling work immediately, even if the async cleanup has to wait.
+        hub.cancel.cancel();
+        Some(hub)
+    }
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -205,7 +267,7 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let data_dir = resolve_data_dir(&handle);
-            let zoom_ctrl = Arc::new(DesktopZoomController::new(handle.clone(), &data_dir));
+            let window_ctrl = Arc::new(DesktopWindowController::new(handle.clone(), &data_dir));
 
             // Loopback-only embedded Hub (fixed preferred port 19900 so WebView2 localStorage
             // persists theme/language cleanly, with automatic fallback if busy).
@@ -220,7 +282,7 @@ fn main() {
                 data_dir: data_dir.clone(),
                 host_root: None,
                 agent_token: None,
-                desktop_zoom: Some(zoom_ctrl.clone()),
+                desktop_window: Some(window_ctrl.clone()),
             };
 
             // Run `start_hub` on a Tokio worker thread (never the main UI thread):
@@ -237,7 +299,7 @@ fn main() {
                 hub: Mutex::new(Some(hub)),
                 url: hub_url.clone(),
                 data_dir: data_dir.clone(),
-                zoom: zoom_ctrl.clone(),
+                window: window_ctrl.clone(),
             });
 
             // Build native system tray with show/hide, autostart toggle, zoom reset, data folder, and clean exit
@@ -319,7 +381,7 @@ fn main() {
                     }
                     "reset_zoom" => {
                         let st = app.state::<HubState>();
-                        let _ = st.zoom.set_zoom(1.0);
+                        let _ = st.window.set_zoom(1.0);
                     }
                     "open_data" => {
                         let st = app.state::<HubState>();
@@ -330,13 +392,17 @@ fn main() {
                         open_url_in_browser(&st.url);
                     }
                     "quit" => {
-                        info!("Exiting Lumen Desktop — flushing metrics to disk");
                         let st = app.state::<HubState>();
-                        let taken = st.hub.lock().ok().and_then(|mut g| g.take());
-                        if let Some(hub) = taken {
-                            tauri::async_runtime::block_on(hub.shutdown());
+                        if let Some(hub) = st.take_for_shutdown() {
+                            info!("Exiting Lumen Desktop — flushing metrics to disk");
+                            // Leave the window event loop free to finish in-flight UI requests.
+                            // Taking the handle once also prevents a second click skipping the flush.
+                            let app = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                hub.shutdown().await;
+                                app.exit(0);
+                            });
                         }
-                        app.exit(0);
                     }
                     _ => {}
                 });
@@ -348,7 +414,7 @@ fn main() {
 
             // Create main native window pointing directly at embedded Lumen Hub
             let parsed_url = url::Url::parse(&hub_url)?;
-            let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
                 .title("Lumen")
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(800.0, 560.0)
@@ -356,10 +422,40 @@ fn main() {
                 .maximizable(true)
                 .minimizable(true)
                 .center()
-                .visible(!start_minimized)
-                .build()?;
+                .visible(!start_minimized);
+            let builder = match window_ctrl.get_theme() {
+                Some(theme) => builder
+                    .theme(Some(native_theme(theme)))
+                    .background_color(window_background(theme)),
+                None => builder,
+            };
 
-            zoom_ctrl.apply_saved();
+            // Only the WebView hosting this instance's loopback Hub owns the caption.
+            // Resolve the origin after binding since the preferred port may be busy.
+            #[cfg(windows)]
+            let builder = {
+                app.add_capability(
+                    tauri::ipc::CapabilityBuilder::new("main-caption")
+                        .window("main")
+                        .local(false)
+                        .remote(hub_url.clone())
+                        .permission("core:window:allow-start-dragging")
+                        .permission("core:window:allow-internal-toggle-maximize")
+                        .permission("core:window:allow-is-maximized")
+                        .permission("core:window:allow-toggle-maximize")
+                        .permission("core:window:allow-minimize")
+                        .permission("core:window:allow-close"),
+                )?;
+                builder
+                    .decorations(false)
+                    .shadow(true)
+                    .initialization_script(
+                        "Object.defineProperty(window, '__LUMEN_CAPTION__', { value: true });",
+                    )
+            };
+            let win = builder.build()?;
+
+            window_ctrl.apply_saved();
 
             if !start_minimized {
                 let _ = win.set_focus();
@@ -374,6 +470,22 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Lumen Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building Lumen Desktop")
+        .run(|app, event| {
+            // On Windows, Tao delivers Exit directly on WM_ENDSESSION and
+            // terminates the process as soon as this callback returns.
+            if !matches!(event, tauri::RunEvent::Exit) {
+                return;
+            }
+            let Some(hub) = app.try_state::<HubState>().and_then(|st| st.take_for_shutdown()) else {
+                return;
+            };
+            tauri::async_runtime::block_on(async move {
+                let result = tokio::time::timeout(Duration::from_secs(2), hub.shutdown()).await;
+                if result.is_err() {
+                    warn!("Timed out waiting for Lumen Hub to stop during session exit");
+                }
+            });
+        });
 }

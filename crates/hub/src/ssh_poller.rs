@@ -23,7 +23,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -375,6 +375,30 @@ pub fn parse_ssh_target(raw: &str) -> Result<SshTarget> {
     Ok(SshTarget { destination, port })
 }
 
+// Windows can start tearing down the session before the desktop event loop
+// exits. Recheck at each spawn, so cancelling a shutdown also resumes polling.
+fn session_ending() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        // SAFETY: This metric takes no pointers and can be queried on any thread.
+        unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn spawn_ssh(mut cmd: Command) -> Result<Child> {
+    if session_ending() {
+        return Err(anyhow!("Skipping SSH while Windows is shutting down"));
+    }
+    cmd.kill_on_drop(true)
+        .spawn()
+        .map_err(|e| anyhow!("Failed to invoke ssh: {e}"))
+}
+
 fn build_ssh_command(address: &str, ssh_key_path: Option<&str>) -> Result<Command> {
     let target = parse_ssh_target(address)?;
     let mut cmd = Command::new("ssh");
@@ -411,6 +435,20 @@ async fn run_ssh_script(
     stdin_script: &str,
     timeout_s: u64,
 ) -> Result<(String, u32)> {
+    tokio::time::timeout(
+        Duration::from_secs(timeout_s),
+        run_ssh_script_without_deadline(address, ssh_key_path, remote_cmd, stdin_script),
+    )
+    .await
+    .map_err(|_| anyhow!("SSH timed out after {timeout_s}s"))?
+}
+
+async fn run_ssh_script_without_deadline(
+    address: &str,
+    ssh_key_path: Option<&str>,
+    remote_cmd: &str,
+    stdin_script: &str,
+) -> Result<(String, u32)> {
     let start = Instant::now();
     let mut cmd = build_ssh_command(address, ssh_key_path)?;
     cmd.arg(remote_cmd);
@@ -418,16 +456,14 @@ async fn run_ssh_script(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to invoke ssh: {e}"))?;
+    let mut child = spawn_ssh(cmd)?;
     if let Some(mut stdin) = child.stdin.take() {
         let lf_script = stdin_script.replace("\r\n", "\n");
         let _ = stdin.write_all(lf_script.as_bytes()).await;
         drop(stdin);
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output())
-        .await
-        .map_err(|_| anyhow!("SSH timed out after {timeout_s}s"))??;
+    let output = child.wait_with_output().await?;
 
     let elapsed_ms = start.elapsed().as_millis() as u32;
     if !output.status.success() {
@@ -556,10 +592,9 @@ pub fn remote_docker_logs_stream(
     ));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to spawn ssh log stream: {e}"))?;
+    let mut child = spawn_ssh(cmd)?;
     let stdout = child
         .stdout
         .take()
@@ -593,14 +628,15 @@ pub async fn remote_disk_scan(
         r#"
 p='{clean}'
 [ -d "$p" ] || {{ echo "not a directory" >&2; exit 1; }}
+tab=$(printf '\t')
 if du -x -B1 --max-depth=0 /dev/null >/dev/null 2>&1; then
-  (du -x -B1 --max-depth=1 "$p" 2>/dev/null || true) | while IFS="$(printf '\t')" read -r sz path; do
+  (du -x -B1 --max-depth=1 "$p" 2>/dev/null || true) | while IFS="$tab" read -r sz path; do
     [ "$path" = "$p" ] && continue
     t="f"; [ -d "$path" ] && t="d"
     printf '%s\t%s\t%s\n' "$sz" "$t" "$path"
   done
 else
-  (du -x -k -d 1 "$p" 2>/dev/null || true) | while IFS="$(printf '\t')" read -r sz path; do
+  (du -x -k -d 1 "$p" 2>/dev/null || true) | while IFS="$tab" read -r sz path; do
     [ "$path" = "$p" ] && continue
     t="f"; [ -d "$path" ] && t="d"
     printf '%s\t%s\t%s\n' "$((sz * 1024))" "$t" "$path"
@@ -609,7 +645,9 @@ fi
 exit 0
 "#
     );
-    let (out, _) = run_ssh_script(address, ssh_key, "sh -s", &script, 120).await?;
+    // A single subtree can keep du silent for hours. Let OpenSSH's ConnectTimeout
+    // and ServerAliveInterval detect connection failures independently of scan time.
+    let (out, _) = run_ssh_script_without_deadline(address, ssh_key, "sh -s", &script).await?;
     let mut entries = Vec::new();
     for line in out.lines() {
         let mut parts = line.splitn(3, '\t');
@@ -677,8 +715,12 @@ pub async fn run_ssh_poller(
 
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
             _ = ticker.tick() => {
+                if session_ending() {
+                    continue;
+                }
                 let ssh_hosts: Vec<HostRecord> = state
                     .storage
                     .list_hosts()
@@ -695,8 +737,10 @@ pub async fn run_ssh_poller(
                 for host in ssh_hosts {
                     let st = state.clone();
                     let hs = host_states.clone();
+                    let cancel = cancel.clone();
                     handles.push(tokio::spawn(async move {
-                        poll_one_ssh_host(st, hs, host).await;
+                        // Dropping the poll also drops its kill-on-drop SSH child.
+                        cancel.run_until_cancelled(poll_one_ssh_host(st, hs, host)).await;
                     }));
                 }
                 for h in handles {
@@ -770,6 +814,8 @@ async fn poll_one_ssh_host(
                 state.ring.fleet_summaries(Utc::now().timestamp_millis()),
             ));
         }
+        // Session shutdown isn't a host failure. Don't back off if the user cancels it.
+        Err(_) if session_ending() => {}
         Err(err) => {
             let failures = {
                 let mut map = host_states.lock().expect("ssh state lock");

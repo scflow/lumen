@@ -16,5 +16,20 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) {
+            return 'react-runtime';
+          }
+          if (
+            id.includes('/src/lib/liquid-glass/upstream/') ||
+            id.includes('/node_modules/@ui-sdk/')
+          ) {
+            return 'liquid-glass';
+          }
+        },
+      },
+    },
   },
 });

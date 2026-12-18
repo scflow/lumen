@@ -1,5 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect x="4" y="4" width="56" height="56" rx="14" fill="#18181b"/>
-  <circle cx="32" cy="32" r="13" fill="none" stroke="#f5f5f7" stroke-width="3.5"/>
-  <circle cx="32" cy="32" r="4.5" fill="#2997ff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">Lumen · 居中折页 · 扁平</title>
+  <defs>
+    <clipPath id="pulse-surface"><path d="M30 91V47C30 40 33 36 39 33L62 20C65 18 68 20 68 24V71C68 76 66 80 61 83L39 96C36 98 35 101 37 103C32 102 30 98 30 91Z"/><path d="M36 99C35 96 38 93 42 90L61 79C65 77 69 76 74 76H104C108 76 110 79 107 82L93 99C90 102 87 104 82 104H44C40 104 37 103 36 99Z"/></clipPath>
+    <linearGradient id="pulse-ink" gradientUnits="userSpaceOnUse" x1="28" y1="0" x2="105" y2="0"><stop offset="0" stop-color="#ffffff" stop-opacity="0.04"/><stop offset="0.26" stop-color="#ffffff" stop-opacity="0.2"/><stop offset="0.56" stop-color="#ffffff" stop-opacity="0.54"/><stop offset="0.83" stop-color="#ffffff" stop-opacity="0.39"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/></linearGradient>
+    <clipPath id="centered-fold-flat-clip"><path d="M45 5H83C113 5 123 15 123 45V83C123 113 113 123 83 123H45C15 123 5 113 5 83V45C5 15 15 5 45 5Z"/></clipPath>
+  </defs>
+  <path d="M45 5H83C113 5 123 15 123 45V83C123 113 113 123 83 123H45C15 123 5 113 5 83V45C5 15 15 5 45 5Z" fill="#278bfa"/>
+  <g id="centered-fold-flat-symbol">
+    <g transform="translate(-5 2)">
+    <path d="M30 91V47C30 40 33 36 39 33L62 20C65 18 68 20 68 24V71C68 76 66 80 61 83L39 96C36 98 35 101 37 103C32 102 30 98 30 91Z" fill="#b1dcff"/>
+    <path d="M36 99C35 96 38 93 42 90L61 79C65 77 69 76 74 76H104C108 76 110 79 107 82L93 99C90 102 87 104 82 104H44C40 104 37 103 36 99Z" fill="#8ac4ff"/>
+    </g>
+  </g>
+  <g transform="translate(-5 2)" clip-path="url(#pulse-surface)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M28 91H44C53 91 58 88 63 84C67 81 71 80 75 80C81 80 82 87 84 92C86 97 88 98 90 98C94 98 96 91 102 91H110" stroke="url(#pulse-ink)" stroke-width="4.8"/>
+  </g>
 </svg>

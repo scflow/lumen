@@ -2,6 +2,7 @@
   import { Cpu, Eye, EyeOff, X } from 'lucide-svelte';
   import { fmtVram, gpuServiceLabel, sevColor } from '../format';
   import { i18n } from '../i18n.svelte';
+  import { drawer, focusPanel, scrim } from '../overlay';
   import { store } from '../store.svelte';
   import type { GpuDevice } from '../types';
   import SyncChart from './SyncChart.svelte';
@@ -45,25 +46,29 @@
 {#if gpu}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="fixed inset-0 z-40 flex justify-end bg-black/45 backdrop-blur-[2px]"
+    class="fixed inset-0 z-40 flex justify-end overflow-hidden p-2 sm:p-[var(--app-gutter)]"
     onclick={onClose}
     onkeydown={(e) => e.key === 'Escape' && onClose()}
   >
+    <div class="glass-scrim pointer-events-none absolute inset-0" aria-hidden="true" transition:scrim></div>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="gpu-detail-title"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
-      class="flex h-full w-full max-w-[820px] flex-col border-l border-[var(--border-strong)] bg-[var(--bg)] shadow-2xl"
+      class="overlay-panel relative flex h-full min-w-0 w-full max-w-[820px] flex-col overflow-hidden"
+      transition:drawer
+      use:focusPanel
     >
       <!-- Header -->
-      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-5 py-3.5">
+      <div class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-3.5 sm:px-5">
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
             <Cpu class="h-4 w-4 text-[var(--accent)]" />
             <span class="mono text-xs font-semibold text-[var(--ink-muted)]">GPU {gpu.index}</span>
-            <h2 class="truncate text-[15px] font-semibold text-[var(--ink)]">{gpu.name}</h2>
+            <h2 id="gpu-detail-title" class="truncate text-[15px] font-semibold text-[var(--ink)]">{gpu.name}</h2>
             {#if gpu.pstate}
               <span class="tag tag-neutral mono">{gpu.pstate}</span>
             {/if}
@@ -78,9 +83,9 @@
           </p>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex max-w-full items-center gap-2">
           {#if gpus.length > 1}
-            <div class="seg-track">
+            <div class="seg-track min-w-0 overflow-x-auto">
               {#each gpus as item}
                 <button
                   type="button"
@@ -97,7 +102,7 @@
             type="button"
             onclick={onClose}
             class="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[7px] text-[var(--ink-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
-            aria-label="Close"
+            aria-label={i18n.lang === 'zh' ? '关闭' : 'Close'}
           >
             <X class="h-4 w-4" />
           </button>
@@ -105,7 +110,7 @@
       </div>
 
       <!-- Scrollable Detail Body -->
-      <div class="flex-1 space-y-4 overflow-y-auto p-5">
+      <div class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4 sm:p-5">
         <!-- Live Spec Summary -->
         <div class="card p-4">
           <div class="num mb-1.5 flex items-baseline justify-between text-xs">
@@ -186,8 +191,8 @@
               {
                 label: i18n.t('gpu.util'),
                 data: series?.util_pct ?? [],
-                stroke: '#0071e3',
-                fill: 'rgba(0, 113, 227, 0.12)',
+                stroke: 'var(--chart-1)',
+                fill: 'var(--chart-fill-1)',
                 unit: '%',
               },
             ]}
@@ -203,8 +208,8 @@
               {
                 label: i18n.t('gpu.vram'),
                 data: series?.vram_used_gb ?? [],
-                stroke: '#28cd41',
-                fill: 'rgba(40, 205, 65, 0.12)',
+                stroke: 'var(--chart-3)',
+                fill: 'var(--chart-fill-3)',
                 unit: ' GB',
               },
             ]}
@@ -219,14 +224,14 @@
               {
                 label: i18n.t('gpu.power'),
                 data: series?.power_w ?? [],
-                stroke: '#ff3b30',
-                fill: 'rgba(255, 59, 48, 0.08)',
+                stroke: 'var(--crit)',
+                fill: 'var(--crit-soft)',
                 unit: ' W',
               },
               {
                 label: i18n.t('gpu.temp'),
                 data: series?.temp_c ?? [],
-                stroke: '#ff9500',
+                stroke: 'var(--chart-4)',
                 unit: '°C',
                 dash: [4, 3],
               },
@@ -244,8 +249,7 @@
               {
                 label: i18n.t('gpu.clock'),
                 data: series?.clock_mhz ?? [],
-                stroke: '#5e5ce6',
-                fill: 'rgba(94, 92, 230, 0.09)',
+                stroke: 'var(--chart-5)',
                 unit: ' MHz',
               },
               ...(hasFanHistory
@@ -253,7 +257,7 @@
                     {
                       label: i18n.t('gpu.fan'),
                       data: series?.fan_pct ?? [],
-                      stroke: '#32ade6',
+                      stroke: 'var(--chart-6)',
                       unit: '%',
                       dash: [4, 3],
                     },

@@ -11,7 +11,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::StreamExt;
 use lumen_core::{
-    AgentIngestPayload, AiServerConfig, AlertRule, FleetResponse, HostMode, HostRecord,
+    AgentIngestPayload, AiServerConfig, AlertRule, DiskScanResult, FleetResponse, HostMode, HostRecord,
     SshConfigImportResult, SshImportOutcome, StreamEvent,
 };
 use rust_embed::RustEmbed;
@@ -68,6 +68,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/desktop/zoom",
             get(get_desktop_zoom).post(set_desktop_zoom),
         )
+        .route("/api/v1/desktop/theme", post(set_desktop_theme))
         .route("/api/v1/ingest", post(agent_ingest))
         .with_state(state);
 
@@ -92,8 +93,8 @@ struct ZoomReq {
 }
 
 async fn get_desktop_zoom(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if let Some(ctrl) = &state.desktop_zoom {
-        Json(json!({ "supported": true, "factor": ctrl.get_zoom() })).into_response()
+    if let Some(ctrl) = &state.desktop_window {
+        Json(json!({ "supported": true, "factor": ctrl.get_zoom(), "theme": ctrl.get_theme() })).into_response()
     } else {
         Json(json!({ "supported": false, "factor": 1.0 })).into_response()
     }
@@ -103,7 +104,7 @@ async fn set_desktop_zoom(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ZoomReq>,
 ) -> Response {
-    let Some(ctrl) = &state.desktop_zoom else {
+    let Some(ctrl) = &state.desktop_window else {
         return (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({ "supported": false, "error": "Desktop zoom unavailable outside desktop app" })),
@@ -124,6 +125,24 @@ async fn set_desktop_zoom(
             Json(json!({ "error": err })),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DesktopThemeReq {
+    theme: crate::DesktopTheme,
+}
+
+async fn set_desktop_theme(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DesktopThemeReq>,
+) -> Response {
+    let Some(ctrl) = &state.desktop_window else {
+        return StatusCode::NOT_IMPLEMENTED.into_response();
+    };
+    match ctrl.set_theme(req.theme) {
+        Ok(()) => Json(json!({ "theme": req.theme })).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))).into_response(),
     }
 }
 
@@ -226,7 +245,10 @@ async fn sse_stream(
         }
     });
 
-    let stream = futures_util::stream::iter(initial).chain(live);
+    // Axum drains active responses before dropping the event sender on shutdown.
+    let stream = futures_util::stream::iter(initial)
+        .chain(live)
+        .take_until(state.shutdown.clone().cancelled_owned());
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
@@ -311,9 +333,12 @@ async fn host_container_action(
         Err(resp) => return resp,
     };
     let addr = rec.address.as_deref().unwrap_or("");
-    match crate::ssh_poller::remote_docker_action(addr, rec.ssh_key_path.as_deref(), &id, &action)
-        .await
-    {
+    let action_request =
+        crate::ssh_poller::remote_docker_action(addr, rec.ssh_key_path.as_deref(), &id, &action);
+    let Some(result) = state.shutdown.run_until_cancelled(action_request).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match result {
         Ok(()) => Json(json!({ "ok": true, "host_id": host_id, "id": id, "action": action }))
             .into_response(),
         Err(err) => (
@@ -337,14 +362,16 @@ async fn host_container_logs(
         Err(resp) => return resp,
     };
     let addr = rec.address.as_deref().unwrap_or("");
-    match crate::ssh_poller::remote_docker_logs_tail(
+    let logs = crate::ssh_poller::remote_docker_logs_tail(
         addr,
         rec.ssh_key_path.as_deref(),
         &id,
         q.tail.min(2000),
-    )
-    .await
-    {
+    );
+    let Some(result) = state.shutdown.run_until_cancelled(logs).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match result {
         Ok(lines) => Json(json!({ "host_id": host_id, "id": id, "lines": lines })).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -359,35 +386,29 @@ async fn host_container_logs_stream(
     Path((host_id, id)): Path<(String, String)>,
     Query(q): Query<LogParams>,
 ) -> Response {
-    if host_id == "local" {
-        return match state.collector.docker().follow_logs(&id, q.tail.min(500)) {
-            Ok(stream) => {
-                let sse = stream.map(|line| Ok::<_, Infallible>(Event::default().data(line)));
-                Sse::new(sse)
-                    .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-                    .into_response()
-            }
-            Err(err) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response(),
-        };
+    let tail = q.tail.min(500);
+    if state.shutdown.is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-
-    let rec = match resolve_ssh_host(&state, &host_id) {
-        Ok(r) => r,
-        Err(resp) => return resp,
+    let logs = if host_id == "local" {
+        state.collector.docker().follow_logs(&id, tail)
+    } else {
+        let rec = match resolve_ssh_host(&state, &host_id) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        crate::ssh_poller::remote_docker_logs_stream(
+            rec.address.as_deref().unwrap_or(""),
+            rec.ssh_key_path.as_deref(),
+            &id,
+            tail,
+        )
     };
-    let addr = rec.address.as_deref().unwrap_or("");
-    match crate::ssh_poller::remote_docker_logs_stream(
-        addr,
-        rec.ssh_key_path.as_deref(),
-        &id,
-        q.tail.min(500),
-    ) {
+    match logs {
         Ok(stream) => {
-            let sse = stream.map(|line| Ok::<_, Infallible>(Event::default().data(line)));
+            let sse = stream
+                .take_until(state.shutdown.clone().cancelled_owned())
+                .map(|line| Ok::<_, Infallible>(Event::default().data(line)));
             Sse::new(sse)
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
                 .into_response()
@@ -405,6 +426,8 @@ struct DiskScanQuery {
     path: String,
     #[serde(default)]
     refresh: Option<String>,
+    #[serde(default)]
+    stream: bool,
 }
 
 impl DiskScanQuery {
@@ -424,6 +447,57 @@ async fn host_disk_scan(
     Path(host_id): Path<String>,
     Query(q): Query<DiskScanQuery>,
 ) -> Response {
+    let remote = if host_id == "local" {
+        None
+    } else {
+        match resolve_ssh_host(&state, &host_id) {
+            Ok(rec) => Some(rec),
+            Err(resp) => return resp,
+        }
+    };
+    let stream = q.stream;
+    let shutdown = state.shutdown.clone();
+    let scan = run_disk_scan(state, host_id, remote, q);
+
+    if stream {
+        // Keep the scan owned by the response so disconnecting drops the SSH child.
+        let events = futures_util::stream::once(async move {
+            match scan.await {
+                Ok(result) => Event::default().json_data(result),
+                Err(err) => Event::default().json_data(json!({ "error": err.to_string() })),
+            }
+        })
+        .take_until(shutdown.cancelled_owned());
+        let keep_alive = KeepAlive::new()
+            .interval(Duration::from_secs(10))
+            .event(Event::default().event("scanning").data("running"));
+        return (
+            [("x-accel-buffering", "no")],
+            Sse::new(events).keep_alive(keep_alive),
+        )
+            .into_response();
+    }
+
+    // Keep the original one-shot JSON contract for existing API clients.
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        result = scan => match result {
+            Ok(result) => Json(result).into_response(),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            ).into_response(),
+        },
+    }
+}
+
+async fn run_disk_scan(
+    state: Arc<AppState>,
+    host_id: String,
+    remote: Option<HostRecord>,
+    q: DiskScanQuery,
+) -> anyhow::Result<DiskScanResult> {
     let key = (host_id.clone(), q.path.clone());
     if !q.is_refresh() {
         if let Some(mut cached) = state
@@ -434,41 +508,27 @@ async fn host_disk_scan(
             .cloned()
         {
             cached.cached = true;
-            return Json(cached).into_response();
+            return Ok(cached);
         }
     }
 
-    let res = if host_id == "local" {
-        let p = q.path.clone();
-        let h = host_id.clone();
-        tokio::task::spawn_blocking(move || lumen_collector::disk_scan::scan_local_dir(&h, &p))
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!(e.to_string())))
-    } else {
-        let rec = match resolve_ssh_host(&state, &host_id) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+    let result = if let Some(rec) = remote {
         let addr = rec.address.as_deref().unwrap_or("");
         crate::ssh_poller::remote_disk_scan(&host_id, addr, rec.ssh_key_path.as_deref(), &q.path)
-            .await
+            .await?
+    } else {
+        tokio::task::spawn_blocking(move || {
+            lumen_collector::disk_scan::scan_local_dir(&host_id, &q.path)
+        })
+        .await??
     };
 
-    match res {
-        Ok(result) => {
-            state
-                .disk_scan_cache
-                .write()
-                .expect("scan cache write")
-                .insert(key, result.clone());
-            Json(result).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    state
+        .disk_scan_cache
+        .write()
+        .expect("scan cache write")
+        .insert(key, result.clone());
+    Ok(result)
 }
 
 // ── Hosts Registry ───────────────────────────────────────────────────────────
@@ -561,10 +621,12 @@ struct TestHostReq {
     ssh_key_path: Option<String>,
 }
 
-async fn test_host(Json(req): Json<TestHostReq>) -> impl IntoResponse {
-    let result =
-        crate::ssh_poller::test_ssh_connection(&req.address, req.ssh_key_path.as_deref()).await;
-    Json(result)
+async fn test_host(State(state): State<Arc<AppState>>, Json(req): Json<TestHostReq>) -> Response {
+    let probe = crate::ssh_poller::test_ssh_connection(&req.address, req.ssh_key_path.as_deref());
+    match state.shutdown.run_until_cancelled(probe).await {
+        Some(result) => Json(result).into_response(),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn discover_ssh_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -630,7 +692,17 @@ async fn import_ssh_config(
 
             let _permit = sem.acquire_owned().await.ok();
             // Probe using the SSH alias itself so OpenSSH honors IdentityFile, Port, ProxyJump, etc.
-            let probe = crate::ssh_poller::test_ssh_connection_timeout(&cand.alias, None, 7).await;
+            let probe = crate::ssh_poller::test_ssh_connection_timeout(&cand.alias, None, 7);
+            let Some(probe) = state.shutdown.run_until_cancelled(probe).await else {
+                return SshImportOutcome {
+                    alias: cand.alias,
+                    status: "skipped".into(),
+                    host_id: None,
+                    os_family: None,
+                    detail: None,
+                    reason: Some("Hub shutting down".into()),
+                };
+            };
             if !probe.ok {
                 return SshImportOutcome {
                     alias: cand.alias,

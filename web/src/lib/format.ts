@@ -88,6 +88,25 @@ export function sevColor(pct: number): string {
   return 'var(--ok)';
 }
 
+/** Keep time axes on one line, including multi-day ranges and zoomed-in samples. */
+export function timeTicks(values: number[]): string[] {
+  const step = values.length > 1 ? values[1] - values[0] : 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return values.map((ts) => {
+    const d = new Date(ts * 1000);
+    const day = `${d.getMonth() + 1}/${d.getDate()}`;
+    const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (step >= 86400) return day;
+    if (step >= 3600) return `${day} ${time}`;
+    return step < 60 ? `${time}:${pad(d.getSeconds())}` : time;
+  });
+}
+
+export function chartColor(styles: CSSStyleDeclaration, color: string): string {
+  const token = /^var\((--[\w-]+)\)$/.exec(color)?.[1];
+  return token ? styles.getPropertyValue(token).trim() : color;
+}
+
 /** Human-readable GPU workload label matching Rust `GpuProcess::service_label()`. */
 export function gpuServiceLabel(p: {
   pid: number;

@@ -1,14 +1,17 @@
 <script lang="ts">
-  import { Menu, Plus } from 'lucide-svelte';
-  import { onMount } from 'svelte';
+  import { Menu, PanelLeft, Search } from 'lucide-svelte';
+  import { onMount, tick } from 'svelte';
   import AddHostModal from './lib/components/AddHostModal.svelte';
   import CommandPalette from './lib/components/CommandPalette.svelte';
+  import GlassRange from './lib/components/GlassRange.svelte';
+  import GlassButton from './lib/liquid-glass/GlassButton.svelte';
   import LogDrawer from './lib/components/LogDrawer.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
-  import { fmtUptime } from './lib/format';
-  import { i18n } from './lib/i18n.svelte';
+  import SettingsPanel from './lib/components/SettingsPanel.svelte';
+  import WindowControls from './lib/components/WindowControls.svelte';
+  import { i18n, type I18nKey } from './lib/i18n.svelte';
   import { store } from './lib/store.svelte';
-  import type { TimeRange } from './lib/types';
+  import type { TabId } from './lib/types';
   import ComputeView from './lib/views/ComputeView.svelte';
   import ContainersView from './lib/views/ContainersView.svelte';
   import DiskIoView from './lib/views/DiskIoView.svelte';
@@ -18,10 +21,48 @@
   import OverviewView from './lib/views/OverviewView.svelte';
   import StorageView from './lib/views/StorageView.svelte';
 
-  const ranges: TimeRange[] = ['15m', '1h', '6h', '24h', '7d'];
+  const views = {
+    overview: OverviewView, compute: ComputeView, storage: StorageView, diskio: DiskIoView,
+    network: NetworkView, gpu: GpuAiView, containers: ContainersView, hosts: HostsAlertsView,
+  };
+  const historicalViews = new Set<TabId>(['overview', 'compute', 'diskio', 'network', 'gpu']);
+  let View = $derived(views[store.tab]);
+  let hasHistory = $derived(historicalViews.has(store.tab));
+  let lastView: TabId | undefined;
+
+  function showView(node: HTMLElement, tab: TabId) {
+    const changed = lastView !== undefined && tab !== lastView;
+    lastView = tab;
+    if (!changed) return;
+
+    node.parentElement?.scrollTo(0, 0);
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches ||
+        document.activeElement?.matches(':focus-visible')) return;
+
+    const animation = node.animate([{ opacity: 0.45, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], {
+      duration: 190,
+      easing: getComputedStyle(node).getPropertyValue('--ease-out').trim(),
+    });
+    return { destroy: () => animation.cancel() };
+  }
+
   let mobileMenuOpen = $state(false);
+  let railHidden = $state(false);
+  const nativeCaption = '__LUMEN_CAPTION__' in window;
+  let mobileNav: HTMLDialogElement;
+  const commandShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
+
+  async function openNavigation() {
+    mobileMenuOpen = true;
+    await tick();
+    mobileNav.showModal();
+  }
 
   let snap = $derived(store.snapshot);
+  let host = $derived(store.currentHostSummary);
+  let hostStatus = $derived<I18nKey>(!store.connected ? 'status.reconnecting' :
+    host && !host.online && host.last_seen_ms > 0 ? 'status.offline' :
+    !snap || !host?.online ? 'status.waiting' : 'status.online');
   let activeHostLabel = $derived(
     store.hostId === 'local'
       ? (snap?.hostname ?? i18n.t('common.local'))
@@ -31,10 +72,17 @@
   onMount(() => {
     store.start();
     let lastWheelAt = 0;
+    const wide = matchMedia('(min-width: 48rem)');
+    const closeWideNav = () => {
+      if (wide.matches && mobileNav.open) mobileNav.close();
+    };
+    wide.addEventListener('change', closeWideNav);
 
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        if (mobileNav.open) mobileNav.close();
+        store.settingsOpen = false;
         store.commandOpen = !store.commandOpen;
         return;
       }
@@ -65,6 +113,7 @@
     window.addEventListener('keydown', onKey, { capture: true });
     window.addEventListener('wheel', onWheel, { passive: false, capture: true });
     return () => {
+      wide.removeEventListener('change', closeWideNav);
       window.removeEventListener('keydown', onKey, { capture: true });
       window.removeEventListener('wheel', onWheel, { capture: true });
       store.stop();
@@ -72,106 +121,104 @@
   });
 </script>
 
-<div class="flex min-h-screen bg-[var(--bg)] text-[var(--ink)]">
+<div class="app-shell" class:rail-hidden={railHidden} class:native-caption={nativeCaption}>
   <!-- Desktop Sidebar -->
-  <div class="sticky top-0 hidden h-screen md:block">
+  <div class="desktop-rail hidden md:block" id="desktop-navigation">
     <Sidebar />
   </div>
 
   <!-- Mobile Sidebar Drawer -->
-  {#if mobileMenuOpen}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class="fixed inset-0 z-40 flex bg-black/45 md:hidden"
-      onclick={() => (mobileMenuOpen = false)}
-      onkeydown={(e) => e.key === 'Escape' && (mobileMenuOpen = false)}
-    >
-      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-      <div onclick={(e) => e.stopPropagation()}>
-        <Sidebar />
-      </div>
-    </div>
-  {/if}
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (native dialog handles Escape) -->
+  <dialog
+    bind:this={mobileNav}
+    class="mobile-navigation"
+    id="mobile-navigation"
+    aria-label={i18n.t('sidebar.navigation')}
+    onclose={() => (mobileMenuOpen = false)}
+    onclick={(e) => { if (e.target === mobileNav) mobileNav.close(); }}
+  >
+    {#if mobileMenuOpen}
+      <Sidebar onNavigate={() => mobileNav.close()} />
+    {/if}
+  </dialog>
 
   <!-- Main Workspace -->
-  <div class="flex min-w-0 flex-1 flex-col">
-    <!-- Clean Context Top Bar -->
-    <header class="sticky top-0 z-20 flex h-[52px] items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--bg)]/90 px-5 backdrop-blur-md">
-      <div class="flex min-w-0 items-center gap-3">
+  <div class="workspace">
+    <header class="toolbar-layout" data-tauri-drag-region="deep">
+      <div class="toolbar-context">
         <button
           type="button"
-          onclick={() => (mobileMenuOpen = true)}
-          class="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[7px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] md:hidden"
+          onclick={openNavigation}
+          aria-label={i18n.t('sidebar.navigation')}
+          aria-expanded={mobileMenuOpen}
+          aria-controls="mobile-navigation"
+          class="icon-control nav-toggle mobile-only"
         >
           <Menu class="h-4 w-4" />
         </button>
 
-        <div class="flex min-w-0 items-baseline gap-2.5">
-          <h1 class="truncate text-[15px] font-semibold tracking-tight text-[var(--ink)]">
-            {activeHostLabel}
+        <button type="button" class="icon-control nav-toggle desktop-only"
+          title={i18n.t('sidebar.toggle')} aria-expanded={!railHidden} aria-controls="desktop-navigation"
+          onclick={() => (railHidden = !railHidden)}>
+          <PanelLeft size={18} strokeWidth={1.7} aria-hidden="true" />
+        </button>
+        <div class="toolbar-identity">
+          <h1 id="view-title" class="toolbar-title">
+            {i18n.t(`nav.${store.tab}`)}
           </h1>
-          {#if snap}
-            <span class="hidden truncate text-xs text-[var(--ink-muted)] lg:inline">
-              {snap.os_name} · {snap.arch} · {i18n.t('common.uptime')} {fmtUptime(snap.uptime_s)}
-            </span>
+          {#if store.tab !== 'hosts'}
+            <div class="toolbar-host" title={`${activeHostLabel} · ${i18n.t(hostStatus)}`}>
+              <span class="status-dot" class:connected={hostStatus === 'status.online'}></span>
+              <span class="truncate">{activeHostLabel}</span>
+              {#if hostStatus !== 'status.online'}
+                <span class="host-warning">{i18n.t(hostStatus)}</span>
+              {:else if snap?.os_name && store.tab !== 'overview'}
+                <span class="toolbar-os truncate">· {snap.os_name}</span>
+              {/if}
+            </div>
           {/if}
         </div>
-      </div>
-
-      <div class="flex items-center gap-2.5">
-        <div class="seg-track">
-          {#each ranges as r}
-            <button
-              type="button"
-              class="seg-btn mono !px-2 !text-[11.5px]"
-              data-active={store.range === r}
-              onclick={() => store.setRange(r)}
-            >
-              {r}
-            </button>
-          {/each}
-        </div>
-
-        <button
-          type="button"
-          onclick={() => store.openAddHost('config')}
-          class="btn-ghost hidden sm:inline-flex"
-        >
-          <Plus class="h-3.5 w-3.5" />
-          <span>{i18n.t('hosts.add_btn')}</span>
+        <button type="button" class="icon-control toolbar-search"
+          aria-label={i18n.t('sidebar.search')} title={`${i18n.t('sidebar.search')} (${commandShortcut})`}
+          onclick={() => (store.commandOpen = true)}>
+          <Search class="h-4 w-4" aria-hidden="true" />
+          <kbd class="toolbar-search-shortcut">{commandShortcut}</kbd>
         </button>
       </div>
+
+      <div class="toolbar-actions" class:toolbar-history={hasHistory} data-tauri-drag-region="false">
+        {#if hasHistory}
+          <GlassRange />
+        {/if}
+        {#if store.tab === 'overview' || store.tab === 'hosts'}
+          <div class:overview-add={store.tab === 'overview'} class="shrink-0">
+            <GlassButton plus label={i18n.t('hosts.add_btn')} onclick={(button) => store.openAddHost(store.tab === 'hosts' ? 'ssh' : 'config', button)} />
+          </div>
+        {/if}
+      </div>
+      {#if nativeCaption}
+        <WindowControls />
+      {/if}
     </header>
 
     <!-- Content -->
-    <main class="mx-auto w-full max-w-[1260px] flex-1 p-5">
-      {#if store.tab === 'overview'}
-        <OverviewView />
-      {:else if store.tab === 'compute'}
-        <ComputeView />
-      {:else if store.tab === 'storage'}
-        <StorageView />
-      {:else if store.tab === 'diskio'}
-        <DiskIoView />
-      {:else if store.tab === 'network'}
-        <NetworkView />
-      {:else if store.tab === 'gpu'}
-        <GpuAiView />
-      {:else if store.tab === 'containers'}
-        <ContainersView />
-      {:else if store.tab === 'hosts'}
-        <HostsAlertsView />
-      {/if}
+    <main class="workspace-main" aria-labelledby="view-title">
+      {#key store.tab}
+        <div use:showView={store.tab}>
+          <View />
+        </div>
+      {/key}
     </main>
   </div>
 
   <AddHostModal />
   <CommandPalette />
+  <SettingsPanel />
   <LogDrawer />
 
   {#if store.desktopZoomSupported && store.zoomToastVisible}
     <div
-      class="num mono pointer-events-none fixed right-5 bottom-5 z-50 rounded-[9px] border border-[var(--border-strong)] bg-[var(--surface)]/95 px-3 py-1.5 text-xs font-semibold text-[var(--ink)] shadow-lg backdrop-blur-sm"
+      class="glass-track num mono pointer-events-none fixed right-5 bottom-5 z-50 px-3 py-1.5 text-xs font-semibold text-[var(--ink)]"
     >
       {Math.round(store.zoom * 100)}%
     </div>

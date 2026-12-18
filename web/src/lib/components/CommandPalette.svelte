@@ -1,187 +1,118 @@
 <script lang="ts">
-  import { Search } from 'lucide-svelte';
+  import { createElement } from 'react';
   import { i18n } from '../i18n.svelte';
+  import { reactHost } from '../liquid-glass/reactHost';
+  import { GlassSearch, type GlassSearchItem } from '../liquid-glass/upstream/glass-search';
   import { store } from '../store.svelte';
   import type { TabId, TimeRange } from '../types';
 
-  let query = $state('');
-  let inputEl: HTMLInputElement | null = $state(null);
+  let dialog: HTMLDialogElement;
+  const views: TabId[] = ['overview', 'compute', 'storage', 'diskio', 'network', 'gpu', 'containers', 'hosts'];
+  const ranges: TimeRange[] = ['15m', '1h', '6h', '24h', '7d'];
 
-  interface CmdItem {
-    id: string;
-    group: string;
-    label: string;
-    hint?: string;
-    run: () => void;
+  function icon(path: string) {
+    return createElement('svg', {
+      viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7,
+      strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+    }, createElement('path', { d: path }));
   }
 
-  let items = $derived.by((): CmdItem[] => {
-    const out: CmdItem[] = [];
-    out.push({
-      id: 'add-host',
-      group: i18n.t('cmd.group_action'),
-      label: i18n.t('cmd.add_host'),
-      run: () => (store.addHostOpen = true),
-    });
+  const viewIcon = icon('M3 4h18v16H3zM3 9h18M9 9v11');
+  const hostIcon = icon('M4 4h16v6H4zM4 14h16v6H4zM7 7h.01M7 17h.01');
+  const containerIcon = icon('m12 3 9 5v8l-9 5-9-5V8zM3 8l9 5 9-5M12 13v8');
+  const actionIcon = icon('m13 2-8 12h7l-1 8 8-12h-7z');
 
-    const navs: [TabId, string][] = [
-      ['overview', i18n.t('nav.overview')],
-      ['compute', i18n.t('nav.compute')],
-      ['storage', i18n.t('nav.storage')],
-      ['diskio', i18n.t('nav.diskio')],
-      ['network', i18n.t('nav.network')],
-      ['gpu', i18n.t('nav.gpu')],
-      ['containers', i18n.t('nav.containers')],
-      ['hosts', i18n.t('nav.hosts')],
+  type Command = GlassSearchItem & { run: () => void };
+  let sources = $derived.by(() => {
+    const actions: Command[] = [
+      { value: 'add-host', label: i18n.t('cmd.add_host'), run: () => store.openAddHost() },
+      { value: 'settings', label: i18n.t('settings.title'), keywords: ['Settings', 'Preferences'], run: () => (store.settingsOpen = true) },
+      { value: 'theme', label: i18n.t('cmd.toggle_theme'), run: () => store.toggleTheme() },
+      { value: 'language', label: i18n.t('cmd.toggle_lang'), run: () => i18n.toggle() },
+      ...ranges.map((range) => ({
+        value: `range-${range}`, label: range, keywords: [i18n.t('cmd.group_range')],
+        run: () => store.setRange(range),
+      })),
     ];
-    for (const [id, label] of navs) {
-      out.push({
-        id: `tab-${id}`,
-        group: i18n.t('cmd.group_view'),
-        label,
-        run: () => store.setTab(id),
-      });
-    }
-    for (const h of store.fleet) {
-      out.push({
-        id: `host-${h.id}`,
-        group: i18n.t('cmd.group_host'),
-        label: h.id === 'local' ? i18n.t('common.local') : h.name,
-        hint: h.online ? i18n.t('status.online') : i18n.t('status.offline'),
-        run: () => store.setHost(h.id),
-      });
-    }
-    for (const r of ['15m', '1h', '6h', '24h', '7d'] as TimeRange[]) {
-      out.push({
-        id: `range-${r}`,
-        group: i18n.t('cmd.group_range'),
-        label: r,
-        run: () => store.setRange(r),
-      });
-    }
-    for (const c of store.snapshot?.docker.items ?? []) {
-      out.push({
-        id: `ct-${c.id}`,
-        group: i18n.t('cmd.group_container'),
-        label: c.name,
-        hint: c.state,
-        run: () => {
-          store.setTab('containers');
-          store.logContainer = c;
-        },
-      });
-    }
-    out.push({
-      id: 'toggle-theme',
-      group: i18n.t('cmd.group_action'),
-      label: i18n.t('cmd.toggle_theme'),
-      run: () => store.toggleTheme(),
-    });
-    out.push({
-      id: 'toggle-lang',
-      group: i18n.t('cmd.group_action'),
-      label: i18n.t('cmd.toggle_lang'),
-      run: () => i18n.toggle(),
-    });
     if (store.desktopZoomSupported) {
-      out.push(
-        {
-          id: 'zoom-in',
-          group: i18n.t('cmd.group_action'),
-          label: i18n.lang === 'zh' ? '放大界面' : 'Zoom In',
-          hint: 'Ctrl +',
-          run: () => store.zoomIn(),
-        },
-        {
-          id: 'zoom-out',
-          group: i18n.t('cmd.group_action'),
-          label: i18n.lang === 'zh' ? '缩小界面' : 'Zoom Out',
-          hint: 'Ctrl -',
-          run: () => store.zoomOut(),
-        },
-        {
-          id: 'zoom-reset',
-          group: i18n.t('cmd.group_action'),
-          label: i18n.lang === 'zh' ? '重置缩放 (100%)' : 'Reset Zoom (100%)',
-          hint: 'Ctrl 0',
-          run: () => store.resetZoom(),
-        },
+      actions.push(
+        { value: 'zoom-in', label: i18n.t('settings.zoom_in'), description: 'Ctrl +', run: () => store.zoomIn() },
+        { value: 'zoom-out', label: i18n.t('settings.zoom_out'), description: 'Ctrl -', run: () => store.zoomOut() },
+        { value: 'zoom-reset', label: i18n.t('settings.zoom_reset'), description: 'Ctrl 0', run: () => store.resetZoom() },
       );
     }
-
-    const q = query.trim().toLowerCase();
-    if (!q) return out.slice(0, 14);
-    return out
-      .filter((x) => x.label.toLowerCase().includes(q) || x.group.toLowerCase().includes(q))
-      .slice(0, 14);
+    return [
+      {
+        value: 'views', label: i18n.t('cmd.group_view'), icon: viewIcon,
+        items: views.map((tab) => ({ value: tab, label: i18n.t(`nav.${tab}`), run: () => store.setTab(tab) })),
+      },
+      {
+        value: 'hosts', label: i18n.t('cmd.group_host'), icon: hostIcon,
+        items: store.fleet.map((host) => ({
+          value: host.id,
+          label: host.id === 'local' ? i18n.t('common.local') : host.name,
+          description: i18n.t(host.online ? 'status.online' : 'status.offline'),
+          keywords: [host.name, host.id],
+          run: () => store.setHost(host.id),
+        })),
+      },
+      {
+        value: 'containers', label: i18n.t('cmd.group_container'), icon: containerIcon,
+        items: (store.snapshot?.docker.items ?? []).map((container) => ({
+          value: container.id, label: container.name, description: container.state,
+          run: () => {
+            store.setTab('containers');
+            store.logContainer = container;
+          },
+        })),
+      },
+      { value: 'actions', label: i18n.t('cmd.group_action'), icon: actionIcon, items: actions },
+    ];
   });
+
+  let search = $derived(createElement(GlassSearch, {
+    layers: sources.filter((source) => source.items.length > 0),
+    label: i18n.t('sidebar.search'),
+    placeholder: i18n.t('cmd.placeholder'),
+    empty: i18n.t('cmd.empty'),
+    limit: 20,
+    tempo: 'quick',
+    layersAfter: 450,
+    arrive: true,
+    className: '!w-full',
+    onAction(item, layer) {
+      dialog.close();
+      sources.find((source) => source.value === layer.value)?.items
+        .find((command) => command.value === item.value)?.run();
+    },
+  }));
+
+  function focusSearch(node: HTMLElement) {
+    const observer = new MutationObserver(() => {
+      const field = node.querySelector('input');
+      if (!field) return;
+      field.focus({ preventScroll: true });
+      observer.disconnect();
+    });
+    observer.observe(node, { childList: true, subtree: true });
+    return { destroy: () => observer.disconnect() };
+  }
 
   $effect(() => {
-    if (store.commandOpen) {
-      query = '';
-      setTimeout(() => inputEl?.focus(), 10);
-    }
+    if (store.commandOpen && !dialog.open) dialog.showModal();
+    if (!store.commandOpen && dialog.open) dialog.close();
   });
-
-  function close() {
-    store.commandOpen = false;
-  }
-
-  function exec(item: CmdItem) {
-    item.run();
-    close();
-  }
 </script>
 
-{#if store.commandOpen}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="fixed inset-0 z-50 flex items-start justify-center bg-black/45 px-4 pt-[14vh] backdrop-blur-[2px]"
-    onclick={close}
-    onkeydown={(e) => e.key === 'Escape' && close()}
-  >
-    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-    <div
-      role="dialog"
-      aria-modal="true"
-      tabindex="-1"
-      class="w-full max-w-lg overflow-hidden rounded-[14px] border border-[var(--border)] bg-[var(--surface)]"
-      style="box-shadow: var(--shadow-modal)"
-      onclick={(e) => e.stopPropagation()}
-    >
-      <div class="flex items-center gap-2.5 border-b border-[var(--border)] px-4 py-3">
-        <Search class="h-4 w-4 text-[var(--ink-muted)]" />
-        <input
-          bind:this={inputEl}
-          bind:value={query}
-          placeholder={i18n.t('cmd.placeholder')}
-          class="w-full bg-transparent text-[13.5px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"
-          onkeydown={(e) => {
-            if (e.key === 'Enter' && items[0]) exec(items[0]);
-            if (e.key === 'Escape') close();
-          }}
-        />
-        <span class="mono rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
-          ESC
-        </span>
-      </div>
-      <div class="max-h-80 overflow-y-auto p-1.5">
-        {#each items as item}
-          <button
-            type="button"
-            onclick={() => exec(item)}
-            class="flex w-full cursor-pointer items-center justify-between rounded-[8px] px-3 py-2 text-left text-[13px] transition hover:bg-[var(--surface-hover)]"
-          >
-            <div class="flex items-center gap-2.5">
-              <span class="w-12 text-[11px] text-[var(--ink-muted)]">{item.group}</span>
-              <span class="font-medium text-[var(--ink)]">{item.label}</span>
-            </div>
-            {#if item.hint}
-              <span class="text-xs text-[var(--ink-muted)]">{item.hint}</span>
-            {/if}
-          </button>
-        {/each}
-      </div>
-    </div>
-  </div>
-{/if}
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (Escape and keyboard focus are native dialog behavior) -->
+<dialog
+  bind:this={dialog}
+  class="command-dialog"
+  aria-label={i18n.t('sidebar.search')}
+  onclose={() => (store.commandOpen = false)}
+  onclick={(event) => { if (event.target === dialog) dialog.close(); }}
+>
+  {#if store.commandOpen}
+    <div class="command-search" use:focusSearch use:reactHost={search}></div>
+  {/if}
+</dialog>

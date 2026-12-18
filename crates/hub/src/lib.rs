@@ -28,10 +28,19 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-/// Optional desktop-host zoom bridge (implemented by `lumen-desktop` via Tauri WebView2).
-pub trait DesktopZoomHandler: Send + Sync {
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopTheme {
+    Light,
+    Dark,
+}
+
+/// Optional bridge to the native window owned by `lumen-desktop`.
+pub trait DesktopWindowHandler: Send + Sync {
     fn get_zoom(&self) -> f64;
     fn set_zoom(&self, factor: f64) -> Result<f64, String>;
+    fn get_theme(&self) -> Option<DesktopTheme>;
+    fn set_theme(&self, theme: DesktopTheme) -> Result<(), String>;
 }
 
 pub struct AppState {
@@ -40,11 +49,12 @@ pub struct AppState {
     pub collector: Arc<LocalCollector>,
     pub alerts: AlertEngine,
     pub events: broadcast::Sender<StreamEvent>,
+    pub shutdown: CancellationToken,
     pub write_tx: mpsc::Sender<PendingSample>,
     pub agent_token: Option<String>,
     pub disk_scan_cache:
         std::sync::RwLock<std::collections::HashMap<(String, String), lumen_core::DiskScanResult>>,
-    pub desktop_zoom: Option<Arc<dyn DesktopZoomHandler>>,
+    pub desktop_window: Option<Arc<dyn DesktopWindowHandler>>,
 }
 
 #[derive(Clone)]
@@ -63,7 +73,7 @@ pub struct HubConfig {
     pub data_dir: PathBuf,
     pub host_root: Option<String>,
     pub agent_token: Option<String>,
-    pub desktop_zoom: Option<Arc<dyn DesktopZoomHandler>>,
+    pub desktop_window: Option<Arc<dyn DesktopWindowHandler>>,
 }
 
 impl Default for HubConfig {
@@ -79,7 +89,7 @@ impl Default for HubConfig {
             data_dir: PathBuf::from("./data"),
             host_root: None,
             agent_token: None,
-            desktop_zoom: None,
+            desktop_window: None,
         }
     }
 }
@@ -139,6 +149,7 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
     let collector = Arc::new(LocalCollector::new("local", cfg.host_root.clone()));
     let (events_tx, _) = broadcast::channel::<StreamEvent>(256);
     let (write_tx, write_rx) = mpsc::channel::<PendingSample>(2048);
+    let cancel = CancellationToken::new();
 
     let state = Arc::new(AppState {
         ring,
@@ -146,13 +157,12 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
         collector,
         alerts: AlertEngine::new(),
         events: events_tx,
+        shutdown: cancel.clone(),
         write_tx,
         agent_token: cfg.agent_token.clone(),
         disk_scan_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
-        desktop_zoom: cfg.desktop_zoom.clone(),
+        desktop_window: cfg.desktop_window.clone(),
     });
-
-    let cancel = CancellationToken::new();
 
     // 1) Batched SQLite writer (flushes every 5s in one transaction per weekly shard)
     let writer_handle = {
@@ -265,10 +275,14 @@ async fn run_local_collector(
 
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
             _ = ticker.tick() => {
                 let ai_cfgs = state.storage.list_ai_servers().unwrap_or_default();
-                let snap = state.collector.collect(&ai_cfgs).await;
+                let collection = state.collector.collect(&ai_cfgs);
+                let Some(snap) = cancel.run_until_cancelled(collection).await else {
+                    break;
+                };
 
                 let pending = PendingSample {
                     host_id: snap.host_id.clone(),

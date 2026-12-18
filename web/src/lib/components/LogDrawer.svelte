@@ -2,9 +2,16 @@
   import { Copy, Pause, Play, RotateCw, Square, X } from 'lucide-svelte';
   import { fmtBytes, fmtElapsedSince, fmtIsoTime } from '../format';
   import { i18n } from '../i18n.svelte';
+  import GlassSegments from '../liquid-glass/GlassSegments.svelte';
+  import GlassFilter from '../liquid-glass/GlassFilter.svelte';
+  import { drawer, focusPanel, scrim } from '../overlay';
   import { store } from '../store.svelte';
 
   let drawerTab = $state<'info' | 'logs'>('info');
+  let drawerTabs = $derived([
+    { value: 'info', label: i18n.lang === 'zh' ? '生命周期与详情' : 'Lifecycle & Details' },
+    { value: 'logs', label: i18n.t('containers.live_logs') },
+  ] as const);
   let lines = $state<string[]>([]);
   let filter = $state('');
   let autoScroll = $state(true);
@@ -73,24 +80,27 @@
   {@const running = activeCt.state === 'running'}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="fixed inset-0 z-50 flex justify-end bg-black/40"
+    class="fixed inset-0 z-50 flex justify-end overflow-hidden p-2 sm:p-[var(--app-gutter)]"
     onclick={() => (store.logContainer = null)}
     onkeydown={(e) => e.key === 'Escape' && (store.logContainer = null)}
   >
+    <div class="glass-scrim pointer-events-none absolute inset-0" aria-hidden="true" transition:scrim></div>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="container-detail-title"
       tabindex="-1"
-      class="flex h-full w-full max-w-3xl flex-col border-l border-[var(--border)] bg-[var(--surface)] p-5"
-      style="box-shadow: var(--shadow-modal)"
+      class="overlay-panel relative flex h-full min-w-0 w-full max-w-3xl flex-col overflow-hidden p-4 sm:p-5"
+      transition:drawer
+      use:focusPanel
       onclick={(e) => e.stopPropagation()}
     >
       <!-- Header -->
-      <div class="mb-3 flex items-start justify-between gap-3">
+      <div class="mb-3 flex shrink-0 flex-wrap items-start justify-between gap-3">
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
-            <h3 class="text-[15px] font-semibold text-[var(--ink)]">{activeCt.name}</h3>
+            <h3 id="container-detail-title" class="truncate text-[15px] font-semibold text-[var(--ink)]" title={activeCt.name}>{activeCt.name}</h3>
             <span
               class={activeCt.health === 'unhealthy'
                 ? 'tag tag-crit'
@@ -134,6 +144,7 @@
           <button
             type="button"
             onclick={() => (store.logContainer = null)}
+            aria-label={i18n.lang === 'zh' ? '关闭' : 'Close'}
             class="btn-ghost !px-2 !py-1.5"
           >
             <X class="h-4 w-4" />
@@ -148,25 +159,14 @@
       {/if}
 
       <!-- Segmented Tabs: Details vs Live Logs -->
-      <div class="mb-3 flex items-center justify-between gap-2">
-        <div class="seg-track">
-          <button
-            type="button"
-            class="seg-btn"
-            data-active={drawerTab === 'info'}
-            onclick={() => (drawerTab = 'info')}
-          >
-            {i18n.lang === 'zh' ? '生命周期与详情' : 'Lifecycle & Details'}
-          </button>
-          <button
-            type="button"
-            class="seg-btn"
-            data-active={drawerTab === 'logs'}
-            onclick={() => (drawerTab = 'logs')}
-          >
-            {i18n.t('containers.live_logs')}
-          </button>
-        </div>
+      <div class="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2">
+        <GlassSegments
+          label={i18n.lang === 'zh' ? '容器视图' : 'Container view'}
+          value={drawerTab}
+          options={drawerTabs}
+          onChange={(next) => (drawerTab = next)}
+          size="sm"
+        />
 
         {#if drawerTab === 'logs'}
           <div class="flex items-center gap-1.5">
@@ -190,7 +190,7 @@
       </div>
 
       {#if drawerTab === 'info'}
-        <div class="space-y-4 overflow-y-auto">
+        <div class="min-h-0 space-y-4 overflow-y-auto overscroll-contain">
           <!-- Resource Strip -->
           <div class="num grid grid-cols-3 gap-3">
             <div class="rounded-[10px] border border-[var(--border)] bg-[var(--surface-muted)] p-3">
@@ -260,22 +260,20 @@
                 {activeCt.ports.length > 0 ? activeCt.ports.join(', ') : '—'}
               </span>
             </div>
-            <div class="flex items-center justify-between px-4 py-2.5">
-              <span class="text-[var(--ink-muted)]">Container ID</span>
-              <span class="mono text-[var(--ink-secondary)]">{activeCt.id}</span>
+            <div class="flex items-center justify-between gap-3 px-4 py-2.5">
+              <span class="shrink-0 text-[var(--ink-muted)]">Container ID</span>
+              <span class="mono min-w-0 text-right break-all text-[var(--ink-secondary)]">{activeCt.id}</span>
             </div>
           </div>
         </div>
       {:else}
-        <input
-          bind:value={filter}
-          placeholder={i18n.t('containers.filter_logs')}
-          class="field mb-3 !text-xs"
-        />
+        <div class="mb-3 max-w-sm">
+          <GlassFilter bind:value={filter} label={i18n.t('containers.filter_logs')} />
+        </div>
 
         <pre
           bind:this={preEl}
-          class="mono flex-1 overflow-auto rounded-[10px] border border-[var(--border)] bg-[#0c0c0e] p-4 text-[11.5px] leading-relaxed text-zinc-200"
+          class="mono min-h-0 flex-1 overflow-auto overscroll-contain rounded-[10px] border border-[var(--border)] bg-[var(--surface-muted)] p-4 text-[11.5px] leading-relaxed text-[var(--ink)]"
         >{filtered.join('\n') || i18n.t('containers.waiting_logs')}</pre>
       {/if}
     </div>

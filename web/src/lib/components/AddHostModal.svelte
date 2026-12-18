@@ -1,6 +1,10 @@
 <script lang="ts">
   import { Check, Copy, Loader2, RefreshCw, X } from 'lucide-svelte';
   import { i18n } from '../i18n.svelte';
+  import GlassSegments from '../liquid-glass/GlassSegments.svelte';
+  import GlassSelect from '../liquid-glass/GlassSelect.svelte';
+  import GlassSurface from '../liquid-glass/GlassSurface.svelte';
+  import { focusPanel, hostDialog, scrim } from '../overlay';
   import { store } from '../store.svelte';
   import type {
     HostTestResult,
@@ -28,6 +32,16 @@
   let importResult = $state<SshConfigImportResult | null>(null);
 
   let mode = $derived(store.addHostTab);
+  let hostModes = $derived([
+    { value: 'config', label: i18n.t('hosts.mode_config') },
+    { value: 'ssh', label: i18n.t('hosts.mode_ssh') },
+    { value: 'agent', label: i18n.t('hosts.mode_agent') },
+  ] as const);
+  let osOptions = $derived([
+    { value: 'auto', label: i18n.t('hosts.os_auto') },
+    { value: 'linux', label: i18n.t('hosts.os_linux') },
+    { value: 'openwrt', label: i18n.t('hosts.os_openwrt') },
+  ] as const);
   let origin = $derived(typeof window !== 'undefined' ? window.location.origin : 'http://HUB:9800');
   let hostSlug = $derived.by(() => {
     const raw = name
@@ -219,68 +233,48 @@
 {#if store.addHostOpen}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 px-4 backdrop-blur-[2px]"
-    onclick={close}
+    class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
+    onclick={(event) => { if (event.target === event.currentTarget) close(); }}
     onkeydown={(e) => e.key === 'Escape' && close()}
   >
+    <div class="glass-scrim pointer-events-none absolute inset-0" aria-hidden="true" transition:scrim></div>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="add-host-title"
       tabindex="-1"
-      class="w-full max-w-[540px] overflow-hidden rounded-[14px] border border-[var(--border)] bg-[var(--surface)]"
-      style="box-shadow: var(--shadow-modal)"
+      class="overlay-panel host-dialog relative flex max-h-full min-w-0 w-full max-w-[540px] flex-col overflow-hidden"
+      transition:hostDialog={store.addHostOrigin}
+      use:focusPanel
       onclick={(e) => e.stopPropagation()}
     >
       <!-- Header -->
-      <div class="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
-        <h2 class="text-[15px] font-semibold text-[var(--ink)]">{i18n.t('hosts.modal_title')}</h2>
+      <GlassSurface />
+      <div data-glass-skip class="flex shrink-0 items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
+        <h2 id="add-host-title" class="text-[15px] font-semibold text-[var(--ink)]">{i18n.t('hosts.modal_title')}</h2>
         <button
           type="button"
           onclick={close}
+          aria-label={i18n.lang === 'zh' ? '关闭' : 'Close'}
           class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[7px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
         >
           <X class="h-4 w-4" />
         </button>
       </div>
 
-      <div class="space-y-4 p-5">
-        <!-- 3-Mode Segmented Switch -->
-        <div class="seg-track grid w-full grid-cols-3">
-          <button
-            type="button"
-            class="seg-btn !py-1.5 text-center"
-            data-active={mode === 'config'}
-            onclick={() => {
-              store.addHostTab = 'config';
-              submitError = null;
-            }}
-          >
-            {i18n.t('hosts.mode_config')}
-          </button>
-          <button
-            type="button"
-            class="seg-btn !py-1.5 text-center"
-            data-active={mode === 'ssh'}
-            onclick={() => {
-              store.addHostTab = 'ssh';
-              submitError = null;
-            }}
-          >
-            {i18n.t('hosts.mode_ssh')}
-          </button>
-          <button
-            type="button"
-            class="seg-btn !py-1.5 text-center"
-            data-active={mode === 'agent'}
-            onclick={() => {
-              store.addHostTab = 'agent';
-              submitError = null;
-            }}
-          >
-            {i18n.t('hosts.mode_agent')}
-          </button>
-        </div>
+      <div data-glass-skip class="min-h-0 space-y-4 overflow-y-auto overscroll-contain p-4 sm:p-5">
+        <GlassSegments
+          label={i18n.lang === 'zh' ? '接入方式' : 'Connection method'}
+          value={mode}
+          options={hostModes}
+          onChange={(next) => {
+            store.addHostTab = next;
+            submitError = null;
+          }}
+          fullWidth
+          className="w-full !grid grid-cols-3 [&_[role=radio]]:!px-1 [&_[role=radio]]:!whitespace-normal"
+        />
 
         {#if mode === 'config'}
           <!-- SSH Config Auto-Discovery & Batch Import -->
@@ -460,14 +454,8 @@
 
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label for="host-os" class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-                    {i18n.t('hosts.os_label')}
-                  </label>
-                  <select id="host-os" bind:value={osFamily} class="field">
-                    <option value="auto">{i18n.t('hosts.os_auto')}</option>
-                    <option value="linux">{i18n.t('hosts.os_linux')}</option>
-                    <option value="openwrt">{i18n.t('hosts.os_openwrt')}</option>
-                  </select>
+                  <GlassSelect label={i18n.t('hosts.os_label')} options={osOptions} value={osFamily}
+                    onChange={(next) => (osFamily = next)} />
                 </div>
                 <div>
                   <label for="host-key" class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
@@ -477,7 +465,7 @@
                     id="host-key"
                     bind:value={sshKeyPath}
                     placeholder={i18n.t('hosts.key_ph')}
-                    class="field mono"
+                    class="field mono min-h-10"
                   />
                 </div>
               </div>
@@ -532,7 +520,7 @@
               </div>
             {/if}
 
-            <div class="flex items-center justify-between gap-2 border-t border-[var(--border)] pt-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3.5">
               <div>
                 {#if mode === 'ssh'}
                   <button

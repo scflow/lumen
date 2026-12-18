@@ -1,169 +1,169 @@
 <script lang="ts">
+  import { ArrowDown, ArrowUp, Cable, Network, Radio, Shield, Wifi } from 'lucide-svelte';
   import SyncChart from '../components/SyncChart.svelte';
   import { fmtBytes, fmtLinkSpeed, fmtSpeed } from '../format';
   import { i18n } from '../i18n.svelte';
+  import GlassFilter from '../liquid-glass/GlassFilter.svelte';
   import { store } from '../store.svelte';
 
-  let snap = $derived(store.snapshot);
+  let network = $derived(store.snapshot?.network);
   let hist = $derived(store.history);
-  let ts = $derived(hist?.timestamps ?? []);
-
   let portSearch = $state('');
-
   let filteredPorts = $derived.by(() => {
-    const list = snap?.network.listening_ports ?? [];
+    const list = network?.listening_ports ?? [];
     const q = portSearch.trim().toLowerCase();
     if (!q) return list;
-    return list.filter(
-      (p) =>
-        String(p.port).includes(q) ||
-        p.address.toLowerCase().includes(q) ||
-        (p.process ?? '').toLowerCase().includes(q),
+    return list.filter((p) =>
+      [p.port, p.address, p.process, p.pid, p.proto].some((v) => v?.toString().toLowerCase().includes(q)),
     );
   });
 </script>
 
-<div class="space-y-4">
+<div class="view-stack">
   <SyncChart
     title={i18n.t('system.network')}
-    subtitle={snap
-      ? `RX ${fmtSpeed(snap.network.rx_mb_s)} · TX ${fmtSpeed(snap.network.tx_mb_s)}`
-      : ''}
-    timestamps={ts}
-    height={200}
+    timestamps={hist?.timestamps ?? []}
+    height={210}
     series={[
       {
-        label: 'RX',
+        label: i18n.lang === 'zh' ? '接收' : 'RX',
         data: hist?.net_rx ?? [],
-        stroke: '#28cd41',
-        fill: 'rgba(40, 205, 65, 0.09)',
+        current: network?.rx_mb_s,
+        stroke: 'var(--chart-3)',
+        fill: 'var(--chart-fill-3)',
         unit: ' MB/s',
       },
       {
-        label: 'TX',
+        label: i18n.lang === 'zh' ? '发送' : 'TX',
         data: hist?.net_tx ?? [],
-        stroke: '#8e8e93',
-        fill: 'rgba(142, 142, 147, 0.07)',
+        current: network?.tx_mb_s,
+        stroke: 'var(--chart-2)',
+        fill: 'var(--chart-fill-2)',
         unit: ' MB/s',
         dash: [4, 3],
       },
     ]}
   />
 
-  {#if snap}
+  {#if network}
     <section class="card overflow-hidden">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
+      <div class="card-header">
         <div class="flex items-center gap-2">
-          <h3 class="text-[13.5px] font-semibold">
-            {i18n.lang === 'zh' ? '网络接口详情' : 'Network Interfaces'}
-          </h3>
-          <span class="tag tag-neutral num">{snap.network.ifaces.length}</span>
+          <h3>{i18n.lang === 'zh' ? '网络接口' : 'Network Interfaces'}</h3>
+          <span class="tag tag-neutral num">{network.ifaces.length}</span>
         </div>
-        <div class="mono flex flex-wrap gap-3 text-xs text-[var(--ink-muted)]">
-          {#if snap.network.primary_ip}<span>IP {snap.network.primary_ip}</span>{/if}
-          {#if snap.network.gateway}<span>GW {snap.network.gateway}</span>{/if}
-          {#if snap.network.dns.length > 0}<span>DNS {snap.network.dns.join(', ')}</span>{/if}
+        <div class="num flex min-w-0 flex-wrap gap-x-4 gap-y-1 text-[12px] wrap-anywhere text-[var(--ink-muted)]">
+          {#if network.primary_ip}<span>IP {network.primary_ip}</span>{/if}
+          {#if network.gateway}<span>{i18n.lang === 'zh' ? '网关' : 'Gateway'} {network.gateway}</span>{/if}
+          {#if network.dns.length > 0}<span>DNS {network.dns.join(', ')}</span>{/if}
         </div>
       </div>
 
-      <div class="overflow-x-auto">
-        <table class="w-full border-collapse text-left text-xs">
-          <thead>
-            <tr class="border-b border-[var(--border)] bg-[var(--surface-muted)] text-[11px] font-medium text-[var(--ink-muted)]">
-              <th class="px-5 py-2.5">{i18n.lang === 'zh' ? '接口' : 'Interface'}</th>
-              <th class="px-3 py-2.5">{i18n.lang === 'zh' ? '状态 / 速率' : 'Link'}</th>
-              <th class="px-3 py-2.5">IPv4 / IPv6</th>
-              <th class="px-3 py-2.5">MAC / MTU</th>
-              <th class="px-3 py-2.5 text-right">{i18n.lang === 'zh' ? '实时下载 / 上传' : 'Live RX / TX'}</th>
-              <th class="px-5 py-2.5 text-right">{i18n.lang === 'zh' ? '累计流量' : 'Total'}</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-[var(--border)]">
-            {#each snap.network.ifaces as nif}
-              <tr class="hover:bg-[var(--surface-muted)]">
-                <td class="px-5 py-2.5">
-                  <div class="flex items-center gap-1.5">
-                    <span class="mono font-semibold text-[var(--ink)]">{nif.name}</span>
-                    <span class="tag tag-neutral">{nif.kind}</span>
-                  </div>
-                </td>
-                <td class="px-3 py-2.5">
-                  <span class={nif.state === 'up' ? 'tag tag-ok' : 'tag tag-neutral'}>
+      <ul class="divide-y divide-[var(--border)]">
+        {#each network.ifaces as nif}
+          {@const Icon = nif.kind === 'wifi' ? Wifi : nif.kind === 'vpn' ? Shield : nif.kind === 'ethernet' ? Cable : Network}
+          <li class="interface-row num">
+            <div class="flex min-w-0 items-center gap-3">
+              <Icon size={19} strokeWidth={1.75} class="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <strong class="text-[14px] font-semibold">{nif.name}</strong>
+                  <span class="inline-flex items-center gap-1.5 text-[12px] text-[var(--ink-muted)]">
+                    <span class="size-1.5 rounded-full" style:background={nif.state === 'up' ? 'var(--ok-dot)' : 'var(--ink-muted)'}></span>
                     {nif.state}
                   </span>
-                  {#if nif.speed_mbps}
-                    <span class="num mono ml-1.5 text-[11px] text-[var(--ink-muted)]">
-                      {fmtLinkSpeed(nif.speed_mbps)}
-                    </span>
-                  {/if}
-                </td>
-                <td class="mono px-3 py-2.5 text-[11px]">
-                  {#if nif.ipv4.length > 0}
-                    <div class="text-[var(--ink)]">{nif.ipv4.join(', ')}</div>
-                  {/if}
-                  {#if nif.ipv6.length > 0}
-                    <div class="max-w-[240px] truncate text-[var(--ink-muted)]">{nif.ipv6[0]}</div>
-                  {/if}
-                  {#if nif.ipv4.length === 0 && nif.ipv6.length === 0}
-                    <span class="text-[var(--ink-muted)]">—</span>
-                  {/if}
-                </td>
-                <td class="mono px-3 py-2.5 text-[11px] text-[var(--ink-muted)]">
-                  <div>{nif.mac ?? '—'}</div>
-                  {#if nif.mtu}<div>MTU {nif.mtu}</div>{/if}
-                </td>
-                <td class="num px-3 py-2.5 text-right">
-                  <div class="font-semibold text-[var(--ink)]">↓ {fmtSpeed(nif.rx_mb_s)}</div>
-                  <div class="text-[11px] text-[var(--ink-secondary)]">↑ {fmtSpeed(nif.tx_mb_s)}</div>
-                </td>
-                <td class="num px-5 py-2.5 text-right text-[11px] text-[var(--ink-muted)]">
-                  <div>↓ {fmtBytes(nif.total_rx_bytes)}</div>
-                  <div>↑ {fmtBytes(nif.total_tx_bytes)}</div>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
+                </div>
+                <div class="mt-0.5 text-[12px] text-[var(--ink-muted)]">
+                  {nif.kind}{#if nif.speed_mbps} · {fmtLinkSpeed(nif.speed_mbps)}{/if}
+                </div>
+              </div>
+            </div>
+
+            <div class="addresses mono">
+              {#each nif.ipv4 as address}<div>{address}</div>{/each}
+              {#each nif.ipv6 as address}<div class="text-[var(--ink-muted)]">{address}</div>{/each}
+              {#if !nif.ipv4.length && !nif.ipv6.length}
+                <span class="text-[var(--ink-muted)]">{i18n.lang === 'zh' ? '无 IP 地址' : 'No IP address'}</span>
+              {/if}
+            </div>
+
+            <div class="hardware mono text-[var(--ink-muted)]">
+              {#if nif.mac}<span>{nif.mac}</span>{/if}
+              {#if nif.mtu}<span>MTU {nif.mtu}</span>{/if}
+            </div>
+
+            <div class="traffic">
+              <div>
+                <div class="rate">
+                  <ArrowDown size={15} strokeWidth={2.3} class="shrink-0 text-[var(--chart-3)]" aria-hidden="true" />
+                  <span class="sr-only">RX</span>{fmtSpeed(nif.rx_mb_s)}
+                </div>
+                {i18n.t('common.total')} {fmtBytes(nif.total_rx_bytes)}
+              </div>
+              <div>
+                <div class="rate">
+                  <ArrowUp size={15} strokeWidth={2.3} class="shrink-0 text-[var(--chart-2)]" aria-hidden="true" />
+                  <span class="sr-only">TX</span>{fmtSpeed(nif.tx_mb_s)}
+                </div>
+                {i18n.t('common.total')} {fmtBytes(nif.total_tx_bytes)}
+              </div>
+            </div>
+          </li>
+        {:else}
+          <li class="py-8 text-center text-[13px] text-[var(--ink-muted)]">
+            {i18n.lang === 'zh' ? '当前节点未上报网络接口' : 'No network interfaces reported'}
+          </li>
+        {/each}
+      </ul>
     </section>
 
     <section class="card overflow-hidden">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
+      <div class="card-header">
         <div class="flex items-center gap-2">
-          <h3 class="text-[13.5px] font-semibold">
-            {i18n.lang === 'zh' ? '监听端口与进程归属' : 'Listening Ports'}
-          </h3>
-          <span class="tag tag-neutral num">{snap.network.listening_ports.length}</span>
+          <h3>{i18n.lang === 'zh' ? '监听端口' : 'Listening Ports'}</h3>
+          {#if network.listening_ports.length}
+            <span class="tag tag-neutral num">{filteredPorts.length}</span>
+          {/if}
         </div>
-        <input
-          bind:value={portSearch}
-          placeholder={i18n.lang === 'zh' ? '过滤端口或进程…' : 'Filter port or process…'}
-          class="field w-56 !py-1 !text-xs"
-        />
+        {#if network.listening_ports.length || portSearch}
+          <div class="panel-search">
+            <GlassFilter
+              bind:value={portSearch}
+              label={i18n.lang === 'zh' ? '过滤端口或进程' : 'Filter ports or processes'}
+              placeholder={i18n.lang === 'zh' ? '搜索端口、地址或进程…' : 'Search port, address or process…'}
+            />
+          </div>
+        {/if}
       </div>
 
       {#if filteredPorts.length === 0}
-        <p class="px-5 py-8 text-center text-xs text-[var(--ink-muted)]">
-          {i18n.lang === 'zh' ? '当前节点暂无监听端口数据' : 'No listening ports reported'}
-        </p>
+        <div class="flex items-center justify-center gap-2 px-5 py-8 text-[13px] text-[var(--ink-muted)]">
+          <Radio size={17} aria-hidden="true" />
+          {#if network.listening_ports.length}
+            {i18n.t('cmd.empty')}
+          {:else}
+            {i18n.lang === 'zh' ? '当前节点未上报监听端口' : 'No listening ports reported by this host'}
+          {/if}
+        </div>
       {:else}
         <div class="max-h-[420px] overflow-auto">
-          <table class="w-full border-collapse text-left text-xs">
-            <thead class="sticky top-0 bg-[var(--surface-muted)]">
-              <tr class="border-b border-[var(--border)] text-[11px] font-medium text-[var(--ink-muted)]">
-                <th class="px-5 py-2">{i18n.lang === 'zh' ? '协议' : 'Proto'}</th>
-                <th class="px-3 py-2">{i18n.lang === 'zh' ? '端口' : 'Port'}</th>
-                <th class="px-3 py-2">{i18n.lang === 'zh' ? '绑定地址' : 'Bind Address'}</th>
-                <th class="px-5 py-2">{i18n.lang === 'zh' ? '进程 / PID' : 'Process / PID'}</th>
+          <table class="tbl num ports">
+            <thead class="sticky top-0">
+              <tr>
+                <th>{i18n.lang === 'zh' ? '端口' : 'Port'}</th>
+                <th>{i18n.lang === 'zh' ? '绑定地址' : 'Bind address'}</th>
+                <th>{i18n.lang === 'zh' ? '进程 / PID' : 'Process / PID'}</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-[var(--border)]">
+            <tbody>
               {#each filteredPorts as lp}
-                <tr class="hover:bg-[var(--surface-muted)]">
-                  <td class="mono px-5 py-2 uppercase text-[var(--ink-muted)]">{lp.proto}</td>
-                  <td class="num mono px-3 py-2 font-semibold text-[var(--ink)]">{lp.port}</td>
-                  <td class="mono px-3 py-2 text-[var(--ink-secondary)]">{lp.address}</td>
-                  <td class="mono px-5 py-2 text-[var(--ink-secondary)]">
+                <tr>
+                  <td>
+                    <strong class="font-semibold">{lp.port}</strong>
+                    <span class="protocol text-[12px] uppercase text-[var(--ink-muted)]">{lp.proto}</span>
+                  </td>
+                  <td class="mono text-[var(--ink-secondary)]">{lp.address}</td>
+                  <td>
                     {lp.process ?? '—'}{#if lp.pid} <span class="text-[var(--ink-muted)]">#{lp.pid}</span>{/if}
                   </td>
                 </tr>
@@ -175,3 +175,78 @@
     </section>
   {/if}
 </div>
+
+<style>
+  .interface-row {
+    display: grid;
+    grid-template-columns: 1fr 1.3fr minmax(136px, 0.75fr) minmax(238px, 1.1fr);
+    align-items: center;
+    gap: 20px;
+    padding: 15px var(--panel-inset);
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }
+
+  .hardware {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .traffic {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    text-align: end;
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  .rate {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    margin-bottom: 2px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .ports {
+    table-layout: fixed;
+    overflow-wrap: anywhere;
+  }
+
+  .ports th:first-child { width: 23%; }
+  .protocol { margin-inline-start: 6px; }
+
+  @container workspace (max-width: 820px) {
+    .interface-row {
+      grid-template-columns: 1fr minmax(230px, 1fr);
+      gap: 12px 16px;
+    }
+
+    .traffic { grid-area: 1 / 2; }
+    .hardware { text-align: end; }
+  }
+
+  @container workspace (max-width: 500px) {
+    .interface-row {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
+    }
+
+    .hardware {
+      text-align: start;
+      flex-flow: row wrap;
+      gap: 4px 12px;
+    }
+
+    .hardware:empty { display: none; }
+    .traffic { grid-area: auto; margin-top: 6px; text-align: start; }
+    .rate { justify-content: flex-start; }
+    .panel-search { flex-basis: 100%; max-width: none; }
+    .ports :is(th, td) { padding-inline: 8px; white-space: normal; }
+    .protocol { display: block; margin-inline-start: 0; }
+  }
+</style>

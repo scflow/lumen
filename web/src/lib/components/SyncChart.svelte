@@ -1,11 +1,14 @@
 <script lang="ts">
   import uPlot from 'uplot';
+  import { untrack } from 'svelte';
+  import { chartColor, fmtSpeed, timeTicks } from '../format';
   import { i18n } from '../i18n.svelte';
   import { store } from '../store.svelte';
 
   export interface SeriesSpec {
     label: string;
     data: (number | null)[];
+    current?: number | null;
     stroke: string;
     fill?: string;
     unit?: string;
@@ -60,12 +63,13 @@
   }
 
   function fmtVal(v: number, unit?: string): string {
+    if (unit?.trim() === 'MB/s') return fmtSpeed(v);
     const s = v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
     return `${s}${unit ?? ''}`;
   }
 
   let structSig = $derived(
-    `${store.theme}|${i18n.lang}|${yMax ?? ''}|${height}|${series.map((s) => `${s.label}|${s.stroke}`).join(',')}`,
+    `${store.theme}|${series.map((s) => `${s.label}|${s.stroke}|${s.fill}|${s.dash}`).join(',')}`,
   );
 
   $effect(() => {
@@ -80,9 +84,9 @@
     const sync = uPlot.sync(syncKey);
 
     const opts: uPlot.Options = {
-      width: Math.max(260, el.clientWidth),
+      width: Math.max(120, el.clientWidth),
       height,
-      padding: [8, 8, 0, 0],
+      padding: [8, 16, 0, 0],
       legend: { show: false },
       cursor: {
         sync: { key: sync.key },
@@ -96,13 +100,17 @@
       axes: [
         {
           stroke: axisColor,
-          grid: { stroke: gridColor, width: 1 },
-          ticks: { stroke: gridColor, width: 1 },
+          grid: { show: false },
+          ticks: { show: false },
+          gap: 10,
+          size: 34,
+          space: 85,
+          values: (_u, vals) => timeTicks(vals),
           font: '11px -apple-system, BlinkMacSystemFont, sans-serif',
         },
         {
           stroke: axisColor,
-          grid: { stroke: gridColor, width: 1 },
+          grid: { stroke: gridColor, width: 1, dash: [4, 4] },
           ticks: { show: false },
           size: 46,
           font: '11px ui-monospace, SF Mono, monospace',
@@ -110,12 +118,12 @@
       ],
       series: [
         { label: i18n.lang === 'zh' ? '时间' : 'Time' },
-        ...series.map((s) => ({
+        ...untrack(() => series).map((s) => ({
           label: s.label,
-          stroke: s.stroke,
+          stroke: chartColor(styles, s.stroke),
           width: 1.65,
           dash: s.dash,
-          fill: s.fill,
+          fill: s.fill ? chartColor(styles, s.fill) : undefined,
           points: { show: false },
           spanGaps: false,
         })),
@@ -140,11 +148,11 @@
     };
 
     plot?.destroy();
-    plot = new uPlot(opts, buildData(), el);
+    plot = new uPlot(opts, untrack(buildData), el);
 
     const ro = new ResizeObserver((entries) => {
       const w = Math.floor(entries[0]?.contentRect.width ?? 0);
-      if (w > 120 && plot) {
+      if (w >= 120 && plot && w !== plot.width) {
         plot.setSize({ width: w, height });
       }
     });
@@ -188,33 +196,44 @@
   });
 </script>
 
-<div class="card p-4">
-  <div class="mb-2.5 flex items-start justify-between gap-2">
+<div class="card time-chart">
+  <div class="card-header">
     <div class="min-w-0">
-      <h3 class="truncate text-[13.5px] font-semibold text-[var(--ink)]">{title}</h3>
+      <h3>{title}</h3>
       {#if subtitle}
-        <p class="mt-0.5 truncate text-xs text-[var(--ink-muted)]">{subtitle}</p>
+        <p class="mt-0.5 text-xs text-[var(--ink-muted)]">{subtitle}</p>
       {/if}
     </div>
-    <div class="flex shrink-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-1 text-[11.5px] text-[var(--ink-secondary)]">
+    <div class="chart-legend">
       {#each series as s, i}
         {@const muted = Boolean(hiddenIdx[i])}
+        {@const current = s.current === undefined ? s.data.at(-1) : s.current}
         <button
           type="button"
           onclick={() => toggleSeries(i)}
-          class="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap transition"
-          style="opacity:{muted ? 0.35 : 1};text-decoration:{muted ? 'line-through' : 'none'}"
+          class="chart-key"
+          aria-pressed={!muted}
         >
-          <span class="h-[2px] w-2.5 shrink-0 rounded-full" style="background:{s.stroke}"></span>
+          <span class="series-mark" style:border-color={s.stroke} class:dashed={!!s.dash}></span>
           <span>{s.label}</span>
+          {#if series.length <= 3}
+            <strong class="num">{current == null ? '—' : fmtVal(current, s.unit)}</strong>
+          {/if}
         </button>
       {/each}
     </div>
   </div>
 
   <!-- Fixed-height container + floating tooltip eliminates ALL hover layout shift -->
-  <div class="relative w-full" style="height:{height}px">
-    <div bind:this={hostEl} class="w-full"></div>
+  <div class="chart-body">
+    <div class="relative w-full" style="height:{height}px">
+    {#if timestamps.length < 2}
+      <div class="grid h-full place-items-center text-[13px] text-[var(--ink-muted)]">
+        {i18n.t('common.collecting')}
+      </div>
+    {:else}
+      <div bind:this={hostEl} class="w-full" title={i18n.t('system.sync_hint')}></div>
+    {/if}
 
     {#if tooltipInfo}
       <div
@@ -241,5 +260,15 @@
         </div>
       </div>
     {/if}
+    </div>
   </div>
 </div>
+
+<style>
+  .time-chart .card-header { border-bottom: none; padding-bottom: 4px; }
+  .chart-key { background: transparent; font-size: 12px; border-radius: 7px; padding: 5px 7px; }
+  .chart-key:hover { background: var(--surface-muted); }
+  .series-mark { width: 16px; border-top: 2px solid; }
+  .series-mark.dashed { border-top-style: dashed; }
+  .chart-key strong { font-size: 15px; font-weight: 600; color: var(--ink); white-space: nowrap; }
+</style>

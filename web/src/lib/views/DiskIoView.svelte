@@ -1,141 +1,285 @@
 <script lang="ts">
+  import { HardDrive } from 'lucide-svelte';
   import Sparkline from '../components/Sparkline.svelte';
   import SyncChart from '../components/SyncChart.svelte';
   import { fmtSpeed, sevColor } from '../format';
   import { i18n } from '../i18n.svelte';
+  import GlassSegments from '../liquid-glass/GlassSegments.svelte';
   import { store } from '../store.svelte';
 
-  let snap = $derived(store.snapshot);
+  let io = $derived(store.snapshot?.disk_io);
   let hist = $derived(store.history);
-  let ts = $derived(hist?.timestamps ?? []);
+  let deviceOptions = $derived([
+    { value: 'physical', label: i18n.lang === 'zh' ? '仅物理盘' : 'Physical' },
+    { value: 'all', label: i18n.lang === 'zh' ? '全部块设备' : 'All devices' },
+  ] as const);
+  let physicalOnly = $state(true);
+  let physical = $derived(io?.devices.filter((d) => d.physical) ?? []);
+  let showPhysical = $derived(physicalOnly && physical.length > 0);
+  let devices = $derived(showPhysical ? physical : (io?.devices ?? []));
 
-  let dioPhysicalOnly = $state(true);
-
-  let dioDevices = $derived.by(() => {
-    const all = snap?.disk_io.devices ?? [];
-    if (!dioPhysicalOnly) return all;
-    const phys = all.filter((d) => d.physical);
-    return phys.length > 0 ? phys : all;
+  // Without /proc/diskstats the collector reports a single process aggregate.
+  let hostIO = $derived(io?.devices.length === 1 && io.devices[0].device === 'host-io');
+  let order = $state<'total' | 'read' | 'write'>('total');
+  let sortOptions = $derived([
+    { value: 'total', label: i18n.t('common.total') },
+    { value: 'read', label: i18n.t('common.read') },
+    { value: 'write', label: i18n.t('common.write') },
+  ] as const);
+  let processes = $derived.by(() => {
+    const rows = (store.snapshot?.processes ?? []).map((p) => {
+      const read = p.disk_read_b_s;
+      const write = p.disk_write_b_s;
+      return { name: p.name, pid: p.pid, read, write, total: (read ?? 0) + (write ?? 0) };
+    });
+    return rows.sort((a, b) => (b[order] ?? -1) - (a[order] ?? -1));
   });
+  let peak = $derived(Math.max(1, ...processes.map((p) => Math.max(p.read ?? 0, p.write ?? 0))));
 </script>
 
-<div class="space-y-4">
+{#snippet processRate(value: number | null, color: string)}
+  <div class="process-rate">
+    <div class="rate-track" aria-hidden="true">
+      <div style:width={`${((value ?? 0) / peak) * 100}%`} style:background={color}></div>
+    </div>
+    <span>{value == null ? '—' : fmtSpeed(value / 1_048_576)}</span>
+  </div>
+{/snippet}
+
+<div class="view-stack">
   <SyncChart
-    title={i18n.t('system.disk_io')}
-    subtitle={snap?.disk_io.sample_interval_s
-      ? `${i18n.t('system.window')} ${snap.disk_io.sample_interval_s.toFixed(1)}s · ${i18n.t('system.sync_hint')}`
-      : i18n.t('system.sync_hint')}
-    timestamps={ts}
+    title={hostIO ? (i18n.lang === 'zh' ? '进程读写总速率' : 'Total Process I/O') : i18n.t('system.disk_io')}
+    subtitle={io?.sample_interval_s ? `${i18n.t('system.window')} ${io.sample_interval_s.toFixed(1)} s` : ''}
+    timestamps={hist?.timestamps ?? []}
     height={210}
     series={[
       {
         label: i18n.t('common.read'),
         data: hist?.disk_read ?? [],
-        stroke: '#0071e3',
-        fill: 'rgba(0, 113, 227, 0.09)',
+        current: io?.available ? io.total_read_mb_s : null,
+        stroke: 'var(--chart-1)',
+        fill: 'var(--chart-fill-1)',
         unit: ' MB/s',
       },
       {
         label: i18n.t('common.write'),
         data: hist?.disk_write ?? [],
-        stroke: '#ff9500',
-        fill: 'rgba(255, 149, 0, 0.08)',
+        current: io?.available ? io.total_write_mb_s : null,
+        stroke: 'var(--chart-4)',
+        fill: 'var(--chart-fill-4)',
         unit: ' MB/s',
         dash: [4, 3],
       },
     ]}
   />
 
-  <section class="card overflow-hidden">
-    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
-      <div class="flex flex-wrap items-center gap-2.5">
-        <h3 class="text-[13.5px] font-semibold">{i18n.t('system.devices')}</h3>
-        {#if snap?.disk_io.available}
-          <span class="num text-xs text-[var(--ink-muted)]">
-            {i18n.t('common.read')} {fmtSpeed(snap.disk_io.total_read_mb_s)}
-            · {i18n.t('common.write')} {fmtSpeed(snap.disk_io.total_write_mb_s)}
-            {#if snap.disk_io.total_read_iops + snap.disk_io.total_write_iops > 0}
-              · {Math.round(snap.disk_io.total_read_iops + snap.disk_io.total_write_iops)} IOPS
+  {#if hostIO}
+    <section class="card overflow-hidden">
+      <div class="card-header">
+        <div class="flex items-center gap-2">
+          <h3>{i18n.lang === 'zh' ? '活跃进程读写' : 'Active Process I/O'}</h3>
+          <span class="tag tag-neutral num">{processes.length}</span>
+        </div>
+        <GlassSegments label={i18n.lang === 'zh' ? '进程排序' : 'Sort processes'} options={sortOptions}
+          value={order} onChange={(next) => (order = next)} size="sm" />
+      </div>
+      {#if processes.length}
+        <table class="tbl num table-fixed">
+          <thead>
+            <tr>
+              <th>{i18n.lang === 'zh' ? '进程 / PID' : 'Process / PID'}</th>
+              <th class="text-right">{i18n.t('common.read')}</th>
+              <th class="text-right">{i18n.t('common.write')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each processes as p (p.pid)}
+              <tr>
+                <td title={p.name}>
+                  <div class="flex flex-wrap items-center gap-x-2">
+                    <span class="truncate font-medium">{p.name}</span>
+                    <span class="text-[12px] text-[var(--ink-muted)]">#{p.pid}</span>
+                  </div>
+                </td>
+                <td>{@render processRate(p.read, 'var(--chart-1)')}</td>
+                <td>{@render processRate(p.write, 'var(--chart-4)')}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {:else}
+        <p class="py-8 text-center text-[13px] text-[var(--ink-muted)]">
+          {i18n.lang === 'zh' ? '当前节点未上报进程' : 'No processes reported by this host'}
+        </p>
+      {/if}
+    </section>
+  {:else}
+    <section class="card overflow-hidden">
+      <div class="card-header">
+        <div class="flex flex-wrap items-center gap-2">
+          <h3>{i18n.t('system.devices')}</h3>
+          {#if io?.available}
+            <span class="tag tag-neutral num">{devices.length}</span>
+            {#if io.total_read_iops + io.total_write_iops > 0}
+              <span class="num text-[12px] text-[var(--ink-muted)]">
+                {i18n.t('common.total')} {Math.round(io.total_read_iops + io.total_write_iops)} IOPS
+              </span>
             {/if}
-          </span>
+          {/if}
+        </div>
+        {#if physical.length > 0}
+          <GlassSegments label={i18n.lang === 'zh' ? '设备筛选' : 'Filter devices'} options={deviceOptions}
+            value={showPhysical ? 'physical' : 'all'} onChange={(next) => (physicalOnly = next === 'physical')} size="sm" />
         {/if}
       </div>
-      <div class="seg-track">
-        <button type="button" class="seg-btn" data-active={dioPhysicalOnly} onclick={() => (dioPhysicalOnly = true)}>
-          {i18n.lang === 'zh' ? '仅物理盘' : 'Physical'}
-        </button>
-        <button type="button" class="seg-btn" data-active={!dioPhysicalOnly} onclick={() => (dioPhysicalOnly = false)}>
-          {i18n.lang === 'zh' ? '全部块设备' : 'All Devices'}
-        </button>
-      </div>
-    </div>
 
-    {#if !snap?.disk_io.available}
-      <p class="px-5 py-10 text-center text-xs text-[var(--ink-muted)]">
-        {snap?.disk_io.warming_up ? i18n.t('system.warming') : i18n.t('system.no_disk_io')}
-      </p>
-    {:else}
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3">
-        {#each dioDevices as d}
-          {@const devHist = hist?.disk_devices[d.device]}
-          <div class="border-b border-r border-[var(--border)] p-4">
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-1.5">
-                <span class="mono text-[13px] font-semibold">{d.device}</span>
-                {#if !d.physical}
-                  <span class="tag tag-neutral">part</span>
+      {#if !io?.available || devices.length === 0}
+        <p class="flex items-center justify-center gap-2 px-5 py-10 text-[13px] text-[var(--ink-muted)]">
+          <HardDrive size={17} aria-hidden="true" />
+          {!io ? i18n.t('common.collecting') : io.warming_up ? i18n.t('system.warming') : i18n.t('system.no_disk_io')}
+        </p>
+      {:else}
+        <ul class="divide-y divide-[var(--border)]">
+          {#each devices as d}
+            {@const trend = hist?.disk_devices[d.device]}
+            <li class="device-row num">
+              <div class="device-name min-w-0">
+                <div class="flex items-center gap-2">
+                  <HardDrive class="shrink-0 text-[var(--ink-muted)]" size={16} aria-hidden="true" />
+                  <span class="truncate text-[14px] font-semibold" title={d.device}>{d.device}</span>
+                  {#if !d.physical}
+                    <span class="tag tag-neutral">{i18n.lang === 'zh' ? '逻辑设备' : 'Logical'}</span>
+                  {/if}
+                </div>
+                {#if d.util_pct != null}
+                  <div class="mt-2 flex items-center gap-2 text-[12px] text-[var(--ink-secondary)]">
+                    <div class="h-[5px] flex-1 overflow-hidden rounded-full bg-[var(--surface-hover)]">
+                      <div class="h-full rounded-full" style="width:{Math.min(100, d.util_pct)}%;background:{sevColor(d.util_pct)}"></div>
+                    </div>
+                    <span>{d.util_pct.toFixed(1)}% {i18n.t('system.util')}</span>
+                  </div>
                 {/if}
               </div>
-              {#if d.util_pct != null}
-                <span class="tag tag-neutral num">{d.util_pct.toFixed(1)}% {i18n.t('system.util')}</span>
+              <dl class="rates">
+                <div>
+                  <dt><span style="background:var(--chart-1)"></span>{i18n.t('common.read')}</dt>
+                  <dd>{fmtSpeed(d.read_mb_s)}</dd>
+                </div>
+                <div>
+                  <dt><span style="background:var(--chart-4)"></span>{i18n.t('common.write')}</dt>
+                  <dd>{fmtSpeed(d.write_mb_s)}</dd>
+                </div>
+                <div>
+                  <dt>IOPS {i18n.lang === 'zh' ? '读 / 写' : 'R / W'}</dt>
+                  <dd>{d.read_iops?.toFixed(0) ?? '—'} / {d.write_iops?.toFixed(0) ?? '—'}</dd>
+                </div>
+                <div>
+                  <dt>{i18n.lang === 'zh' ? '延迟 读 / 写' : 'Latency R / W'} (ms)</dt>
+                  <dd>{d.read_lat_ms?.toFixed(2) ?? '—'} / {d.write_lat_ms?.toFixed(2) ?? '—'}</dd>
+                </div>
+              </dl>
+              {#if trend}
+                <div class="device-trend min-w-0" aria-hidden="true">
+                  <Sparkline primary={trend.read_mb_s} secondary={trend.write_mb_s} height={44} />
+                </div>
               {/if}
-            </div>
-            {#if d.util_pct != null}
-              <div class="mt-2 h-[4px] overflow-hidden rounded-full bg-[var(--surface-hover)]">
-                <div
-                  class="h-full rounded-full"
-                  style="width:{Math.min(100, d.util_pct)}%;background:{sevColor(d.util_pct)}"
-                ></div>
-              </div>
-            {/if}
-            <div class="num mt-3 grid grid-cols-2 gap-y-2 text-xs">
-              <div>
-                <div class="text-[10.5px] text-[var(--ink-muted)]">{i18n.t('common.read')}</div>
-                <div class="font-semibold">{fmtSpeed(d.read_mb_s)}</div>
-              </div>
-              <div>
-                <div class="text-[10.5px] text-[var(--ink-muted)]">{i18n.t('common.write')}</div>
-                <div class="font-semibold">{fmtSpeed(d.write_mb_s)}</div>
-              </div>
-              <div>
-                <div class="text-[10.5px] text-[var(--ink-muted)]">IOPS (R / W)</div>
-                <div class="text-[var(--ink-secondary)]">
-                  {d.read_iops != null ? `${Math.round(d.read_iops)} / ${Math.round(d.write_iops ?? 0)}` : '—'}
-                </div>
-              </div>
-              <div>
-                <div class="text-[10.5px] text-[var(--ink-muted)]">
-                  {i18n.lang === 'zh' ? '延迟 (读 / 写)' : 'Latency (R / W)'}
-                </div>
-                <div class="text-[var(--ink-secondary)]">
-                  {d.read_lat_ms != null ? `${d.read_lat_ms.toFixed(2)}` : '—'} / {d.write_lat_ms != null ? `${d.write_lat_ms.toFixed(2)} ms` : '—'}
-                </div>
-              </div>
-            </div>
-            {#if devHist}
-              <div class="mt-3">
-                <Sparkline
-                  primary={devHist.read_mb_s}
-                  secondary={devHist.write_mb_s}
-                  colorA="var(--chart-1)"
-                  colorB="var(--chart-4)"
-                  height={32}
-                />
-              </div>
-            {/if}
-          </div>
-        {/each}
-      </div>
-    {/if}
-  </section>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {/if}
 </div>
+
+<style>
+  .process-rate {
+    display: flex;
+    align-items: center;
+    justify-content: end;
+    gap: 12px;
+    text-align: end;
+  }
+
+  .rate-track {
+    flex: 1;
+    height: 5px;
+    overflow: hidden;
+    background: var(--surface-hover);
+    border-radius: 5px;
+  }
+
+  .rate-track div { height: 100%; }
+  .process-rate span { min-width: 84px; }
+
+  @container workspace (max-width: 550px) {
+    .rate-track { display: none; }
+    .process-rate span { min-width: 0; }
+    .tbl :is(th, td) { padding-inline: 6px; }
+  }
+
+  .device-row {
+    display: grid;
+    grid-template-columns: minmax(170px, 1.25fr) minmax(0, 3fr);
+    align-items: center;
+    gap: 14px clamp(18px, 2.5cqw, 42px);
+    padding: 20px var(--panel-inset);
+  }
+
+  .device-row:has(.device-trend) {
+    grid-template-columns: minmax(170px, 1.25fr) minmax(0, 3fr) minmax(130px, 1fr);
+  }
+
+  .rates {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1.1fr 1.25fr;
+    gap: 12px;
+    overflow-wrap: anywhere;
+  }
+
+  dt {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  dt span {
+    width: 7px;
+    height: 7px;
+    flex-shrink: 0;
+    border-radius: 50%;
+  }
+
+  dd {
+    margin-top: 3px;
+    font-size: 14px;
+    font-weight: 550;
+  }
+
+  @container workspace (max-width: 920px) {
+    .device-row,
+    .device-row:has(.device-trend) {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    }
+
+    .device-trend {
+      grid-area: 1 / 2;
+    }
+
+    .rates,
+    .device-name:only-of-type {
+      grid-column: 1 / -1;
+    }
+  }
+
+  @container workspace (max-width: 520px) {
+    .device-row,
+    .device-row:has(.device-trend) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .device-trend { grid-area: auto; }
+    .rates { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
