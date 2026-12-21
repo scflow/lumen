@@ -4,7 +4,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use lumen_hub::{start_hub, DesktopTheme, DesktopWindowHandler, EmbeddedHub, HubConfig};
+use lumen_hub::{DesktopTheme, DesktopWindowHandler, EmbeddedHub, HubConfig, start_hub};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,14 +35,15 @@ impl DesktopWindowController {
             .map(|v| (v.clamp(MIN_ZOOM, MAX_ZOOM) * 100.0).round() / 100.0)
             .unwrap_or(1.0);
         let theme_file = data_dir.join("ui_theme.txt");
-        let theme = std::fs::read_to_string(&theme_file)
-            .ok()
-            .and_then(|value| match value.trim() {
-                "system" => Some(DesktopTheme::System),
-                "light" => Some(DesktopTheme::Light),
-                "dark" => Some(DesktopTheme::Dark),
-                _ => None,
-            });
+        let theme =
+            std::fs::read_to_string(&theme_file)
+                .ok()
+                .and_then(|value| match value.trim() {
+                    "system" => Some(DesktopTheme::System),
+                    "light" => Some(DesktopTheme::Light),
+                    "dark" => Some(DesktopTheme::Dark),
+                    _ => None,
+                });
         Self {
             app,
             zoom_file,
@@ -105,8 +106,13 @@ impl DesktopWindowHandler for DesktopWindowController {
         if *current == Some(theme) {
             return Ok(());
         }
-        let window = self.app.get_webview_window("main").ok_or("Desktop window unavailable")?;
-        window.set_theme(native_theme(theme)).map_err(|err| err.to_string())?;
+        let window = self
+            .app
+            .get_webview_window("main")
+            .ok_or("Desktop window unavailable")?;
+        window
+            .set_theme(native_theme(theme))
+            .map_err(|err| err.to_string())?;
         *current = Some(theme);
         let label = match theme {
             DesktopTheme::System => "system",
@@ -221,22 +227,72 @@ fn open_folder(path: &Path) {
     }
 }
 
-fn open_url_in_browser(url: &str) {
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+#[cfg(windows)]
+fn open_url_in_browser(url: &str) -> Result<(), &'static str> {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let target: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    // SAFETY: target is nul-terminated and lives until the call returns. The
+    // shell receives a URL and no parameters. Values <= 32 indicate failure.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::w!("open"),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err("browser_unavailable")
     }
 }
+
+#[cfg(not(windows))]
+fn open_url_in_browser(url: &str) -> Result<(), &'static str> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "browser_unavailable")
+}
+
+// The WebView can select a guide by name, never pass a URL to the shell.
+fn guide_url(guide: &str) -> Option<&'static str> {
+    static LINKS: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../web/src/lib/monitor/guideLinks.json"))
+            .expect("valid notification guide links")
+    });
+    LINKS
+        .get(guide)?
+        .as_str()
+        .filter(|url| url.starts_with("https://"))
+}
+
+fn guide_capability(origin: String) -> tauri::ipc::CapabilityBuilder {
+    tauri::ipc::CapabilityBuilder::new("notification-guides")
+        .window("main")
+        .local(false)
+        .remote(origin)
+        .permission("allow-open-notification-guide")
+}
+
+#[tauri::command]
+fn open_notification_guide(guide: &str) -> Result<(), &'static str> {
+    open_url_in_browser(guide_url(guide).ok_or("unknown_guide")?)
+}
+
+#[cfg(test)]
+mod guide_tests;
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
     std::env::var(key)
@@ -248,8 +304,9 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "lumen_desktop=info,lumen_hub=info,lumen_collector=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "lumen_desktop=info,lumen_hub=info,lumen_collector=info".into()
+            }),
         )
         .init();
 
@@ -261,6 +318,7 @@ fn main() {
             show_main_window(app);
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![open_notification_guide])
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -390,7 +448,9 @@ fn main() {
                     }
                     "open_browser" => {
                         let st = app.state::<HubState>();
-                        open_url_in_browser(&st.url);
+                        if let Err(err) = open_url_in_browser(&st.url) {
+                            warn!(err, "Cannot open the dashboard in the default browser");
+                        }
                     }
                     "quit" => {
                         let st = app.state::<HubState>();
@@ -414,6 +474,7 @@ fn main() {
             tray_builder.build(app)?;
 
             // Create main native window pointing directly at embedded Lumen Hub
+            app.add_capability(guide_capability(hub_url.clone()))?;
             let parsed_url = url::Url::parse(&hub_url)?;
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
                 .title("Lumen")
@@ -490,7 +551,10 @@ fn main() {
             if !matches!(event, tauri::RunEvent::Exit) {
                 return;
             }
-            let Some(hub) = app.try_state::<HubState>().and_then(|st| st.take_for_shutdown()) else {
+            let Some(hub) = app
+                .try_state::<HubState>()
+                .and_then(|st| st.take_for_shutdown())
+            else {
                 return;
             };
             tauri::async_runtime::block_on(async move {

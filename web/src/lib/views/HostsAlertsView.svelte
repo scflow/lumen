@@ -1,418 +1,243 @@
 <script lang="ts">
-  import { Bell, BellOff, FileInput, Loader2, Plug, Plus, Trash2 } from 'lucide-svelte';
-  import { fmtRelativeTime } from '../format';
+  import { CircleCheck, Loader2, Plug, Server, SlidersHorizontal, Trash2 } from 'lucide-svelte';
+  import NotificationIcon from '../components/NotificationIcon.svelte';
+  import GlassButton from '../liquid-glass/GlassButton.svelte';
+  import GlassFilter from '../liquid-glass/GlassFilter.svelte';
+  import GlassSegments from '../liquid-glass/GlassSegments.svelte';
   import { i18n } from '../i18n.svelte';
-  import GlassSelect from '../liquid-glass/GlassSelect.svelte';
   import { store } from '../store.svelte';
-  import type { HostTestResult } from '../types';
+  import type { AlertEvent, HostTestResult } from '../types';
+  import { host, tr, when, request, elapsed } from '../monitor/common';
+  import Modal from '../monitor/Modal.svelte';
+  import IncidentDetails from '../monitor/IncidentDetails.svelte';
+  import '../monitor/monitor.css';
 
-  let ruleName = $state('');
-  let ruleMetric = $state('gpu_temp_c');
-  let ruleThreshold = $state(82);
-  let ruleWebhook = $state('');
-  let saving = $state(false);
-  let hostError = $state('');
-  let ruleError = $state('');
-  let alerts: HTMLDivElement;
+  const scopes = $derived([
+    {value:'all', label:tr('全部','All')},
+    {value:'issues', label:tr('仅看异常','Issues only')},
+  ] as const);
+  const periods = $derived([
+    {value:'active', label:i18n.t('alerts.active')},
+    {value:'history', label:tr('最近 100 条','Latest 100')},
+  ] as const);
+
+  let filter = $state('');
+  let onlyIssues = $state(false);
+  let history = $state(false);
+  let details = $state<AlertEvent|null>(null);
+  let query = $state('');
+  let removing = $state('');
+  let busy = $state(false);
+  let error = $state('');
   let testing = $state<Record<string, boolean>>({});
-  let testFeedback = $state<Record<string, HostTestResult>>({});
-  let recordById = $derived(Object.fromEntries(store.hostRecords.map((r) => [r.id, r])));
-  let onlineCount = $derived(store.fleet.filter((host) => host.online).length);
-  let metricLabel = $derived(i18n.lang === 'zh' ? '告警指标' : 'Alert metric');
-  let thresholdLabel = $derived(i18n.lang === 'zh' ? '阈值' : 'Threshold');
-  let metrics = $derived([
-    { value: 'gpu_temp_c', label: i18n.lang === 'zh' ? 'GPU 温度 (°C)' : 'GPU Temp (°C)' },
-    { value: 'vram_pct', label: i18n.lang === 'zh' ? '显存 (%)' : 'VRAM (%)' },
-    { value: 'cpu_pct', label: 'CPU (%)' },
-    { value: 'mem_pct', label: i18n.lang === 'zh' ? '内存 (%)' : 'Memory (%)' },
-    { value: 'disk_pct', label: i18n.lang === 'zh' ? '磁盘 (%)' : 'Disk (%)' },
-  ]);
+  let feedback = $state<Record<string, HostTestResult>>({});
+  let records = $derived(Object.fromEntries(store.hostRecords.map(r => [r.id, r])));
+  let online = $derived(store.fleet.filter(h=>h.online).length);
+  let trouble = $derived(new Set(store.activeAlerts.map(ev=>ev.host_id)));
+  let disconnected = $derived(new Set(store.activeAlerts.filter(ev=>ev.subject==='SSH'||ev.subject==='Agent').map(ev=>ev.host_id)));
+  let hosts = $derived(store.fleet.filter(h=>(!onlyIssues || !h.online || h.collection_issues?.length || trouble.has(h.id)) &&
+    [h.name,h.id,host(h.id),h.os_name,records[h.id]?.address].join(' ').toLowerCase().includes(filter.trim().toLowerCase())));
+  let events = $derived((history ? store.alertEvents : store.activeAlerts).filter(e=>
+    [e.rule_name,e.message,e.subject,host(e.host_id)].join(' ').toLowerCase().includes(query.trim().toLowerCase())));
 
-  async function send(url: string, method: 'POST' | 'DELETE', body?: object) {
-    const r = await fetch(url, {
-      method,
-      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
-    });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data?.error || r.statusText);
-    return data;
+  async function retest(id:string) {
+    const rec=records[id];
+    testing[id]=true;
+    delete feedback[id];
+    try { feedback[id]=await request<HostTestResult>('hosts/test','POST',{address:rec.address,ssh_key_path:rec.ssh_key_path}) }
+    catch {error=tr('连接测试失败','Connection test failed')}
+    finally { testing[id]=false }
   }
-
-  async function retestHost(id: string) {
-    const rec = recordById[id];
-    if (!rec?.address) return;
-    testing[id] = true;
-    hostError = '';
-    delete testFeedback[id];
+  async function remove() {
+    busy=true;
     try {
-      testFeedback[id] = await send('/api/v1/hosts/test', 'POST', {
-        address: rec.address, ssh_key_path: rec.ssh_key_path,
-      });
-    } catch (e) {
-      hostError = String(e);
-    } finally {
-      delete testing[id];
-    }
+      await request('hosts/'+encodeURIComponent(removing),'DELETE');
+      await Promise.all([store.fetchFleet(),store.fetchHostRecords(),store.fetchAlerts()]);
+      removing='';
+    } catch {error=tr('移除主机失败','Failed to remove host');removing=''}
+    finally { busy=false }
   }
-
-  async function removeHost(id: string) {
-    hostError = '';
-    try {
-      await send(`/api/v1/hosts/${encodeURIComponent(id)}`, 'DELETE');
-      await Promise.all([store.fetchFleet(), store.fetchHostRecords()]);
-    } catch (e) {
-      hostError = String(e);
-    }
-  }
-
-  async function addRule(e: Event) {
-    e.preventDefault();
-    if (!ruleName.trim() || saving) return;
-    saving = true;
-    ruleError = '';
-    try {
-      await send('/api/v1/alerts/rules', 'POST', {
-        name: ruleName.trim(),
-        host_id: '*',
-        metric: ruleMetric,
-        threshold: Number(ruleThreshold),
-        duration_s: 20,
-        webhook_url: ruleWebhook.trim() || null,
-        enabled: true,
-      });
-      ruleName = '';
-      ruleWebhook = '';
-      await store.fetchAlerts();
-    } catch (e) {
-      ruleError = String(e);
-    } finally {
-      saving = false;
-    }
-  }
-
-  async function deleteRule(id: string) {
-    ruleError = '';
-    try {
-      await send(`/api/v1/alerts/rules/${encodeURIComponent(id)}`, 'DELETE');
-      await store.fetchAlerts();
-    } catch (e) {
-      ruleError = String(e);
-    }
-  }
+  function inspect(id:string) {store.setHost(id);store.setTab('overview')}
 </script>
 
-<div class="view-stack" class:many-hosts={store.fleet.length >= 5}>
-  <section class="card overflow-hidden">
-    <div class="card-header">
-      <div class="flex flex-wrap items-center gap-2">
-        <h2>{i18n.t('hosts.title')}</h2>
-        <span class="num text-[12px] text-[var(--ink-muted)]">
-          {onlineCount} / {store.fleet.length} {i18n.t('status.online')}
-        </span>
-      </div>
-      <div class="flex items-center gap-1">
-        <button type="button" class="icon-control jump-to-alerts" title={i18n.t('alerts.rules')}
-          onclick={() => alerts.scrollIntoView({ block: 'start' })}>
-          <Bell size={16} />
-        </button>
-        <button type="button" onclick={(event) => store.openAddHost('config', event.currentTarget)}
-          class="btn-ghost import-hosts" title={i18n.t('hosts.import_btn')}>
-          <FileInput size={14} />
-          <span class="full-import">{i18n.t('hosts.import_btn')}</span>
-          <span class="short-import">SSH</span>
-        </button>
-      </div>
+{#snippet meter(value:number|null)}
+  <div class="meter num"><span>{value==null?'—':Math.round(value)+'%'}</span>
+    <i><b style:width={(value??0)+'%'} style:background={(value??0)>=90?'var(--warn-dot)':undefined}></b></i>
+  </div>
+{/snippet}
+<div class="monitor">
+  {#if store.alertError || error}
+    <div role="alert" class="monitor-error">{error || tr('告警数据加载失败','Could not load alerts')}
+      <button class="btn-ghost" onclick={()=>{error='';store.fetchAlerts()}}>{tr('重试','Retry')}</button>
     </div>
-
-    {#if hostError}<p role="alert" class="error">{hostError}</p>{/if}
-    <div class="host-list divide-y divide-[var(--border)]">
-      {#each store.fleet as h (h.id)}
-        {@const rec = recordById[h.id]}
-        {@const fb = testFeedback[h.id]}
-        <div class="host-row">
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="availability" class:online={h.online} role="img"
-                aria-label={i18n.t(h.online ? 'status.online' : 'status.offline')}></span>
-              <button type="button" class="min-w-0 cursor-pointer truncate font-semibold hover:text-[var(--accent)]"
-                title={h.name + ' · ' + i18n.t('nav.overview')}
-                onclick={() => { store.setHost(h.id); store.setTab('overview'); }}>
-                {h.id === 'local' ? i18n.t('common.local') : h.name}
-              </button>
-              {#if h.id !== 'local'}<span class="tag tag-neutral mono uppercase">{h.mode}</span>{/if}
-              {#if !h.online}<span class="secondary">{i18n.t('status.offline')}</span>{/if}
-            </div>
-            <div class="secondary mt-1 flex flex-wrap gap-x-2 wrap-anywhere">
-              <span>{h.os_name || (h.os_family !== 'unknown' ? h.os_family : '')}</span>
-              {#if rec?.address}<span class="mono">{rec.address}</span>{/if}
-            </div>
+  {/if}
+  {#if store.alertSection==='fleet'}
+    <section class="card overflow-hidden">
+      <header class="card-header">
+        <div class="monitor-line">
+          <Server size={17} class="text-[var(--accent)]"/>
+          <h2>{i18n.t('hosts.title')}</h2>
+          <span class="tag tag-neutral num">{online} / {store.fleet.length} {i18n.t('status.online')}</span>
+        </div>
+        <div class="monitor-line fleet-controls">
+          <GlassSegments label={tr('主机状态','Host status')} value={onlyIssues?'issues':'all'}
+            options={scopes} size="sm" onChange={v=>onlyIssues=v==='issues'} />
+          <div class="panel-search">
+            <GlassFilter label={tr('搜索主机','Search hosts')} bind:value={filter} />
           </div>
-          <dl class="host-vitals num">
-            <div>
-              <dt>CPU</dt>
-              <dd>{h.online && h.cpu_pct != null ? h.cpu_pct.toFixed(0) + '%' : '—'}</dd>
+          <div class="flex items-center gap-2 fleet-buttons">
+            <GlassButton label={tr('导入 SSH','Import SSH')} onclick={button=>store.openAddHost('config',button)} />
+            <GlassButton plus label={i18n.t('hosts.add_btn')} onclick={button=>store.openAddHost('ssh',button)} />
+          </div>
+        </div>
+      </header>
+      <div class="fleet-list">
+        <div class="fleet-row monitor-head">
+          <span>{tr('主机 / 系统','Host / OS')}</span><span>{tr('状态','Status')}</span><span>CPU</span>
+          <span>{i18n.t('overview.memory')}</span><span>GPU</span><span class="contact">{tr('最近联系','Last contact')}</span><span></span>
+        </div>
+        {#each hosts as h (h.id)}
+          {@const fb=feedback[h.id]}
+          {@const warning=h.online && i18n.collectionIssues(h.collection_issues)}
+          <div class="fleet-row monitor-row">
+            <div class="min-w-0">
+              <div class="monitor-line">
+                <button class="monitor-link truncate" onclick={()=>inspect(h.id)}>{host(h.id)}</button>
+                <span class="tag tag-neutral uppercase">{h.mode}</span>
+              </div>
+              <p class="monitor-note truncate" title={records[h.id]?.address??h.os_name}>{h.os_name}</p>
             </div>
-            <div>
-              <dt>{i18n.t('overview.memory')}</dt>
-              <dd>{h.online && h.mem_pct != null ? h.mem_pct.toFixed(0) + '%' : '—'}</dd>
+            <div class="flex flex-wrap gap-x-2 items-center">
+              <span class="flex items-center gap-1.5"><i class="status-dot" class:connected={h.online} class:offline={!h.online}></i>
+                {i18n.t(h.online?'status.online':(h.last_seen_ms||disconnected.has(h.id))?'status.offline':'status.waiting')}</span>
+              {#if trouble.has(h.id)}
+                <button class="text-left text-xs text-[var(--warn)] cursor-pointer" onclick={()=>{query=host(h.id);history=false;store.showAlerts('events')}}>
+                  {warning || tr('有告警','Alert')}
+                </button>
+              {:else if warning}
+                <span class="text-xs text-[var(--warn)]">{warning}</span>
+              {/if}
             </div>
-            <div>
-              <dt>GPU</dt>
-              <dd>{h.gpu_count || '—'}</dd>
+            <div class="stat"><small>CPU</small>{@render meter(h.online?h.cpu_pct:null)}</div>
+            <div class="stat"><small>{i18n.t('overview.memory')}</small>{@render meter(h.online?h.mem_pct:null)}</div>
+            <div class="stat num"><small>GPU</small>{h.online && h.gpu_count ? h.gpu_count : '—'}</div>
+            <div class="monitor-note num contact" title={h.last_seen_ms?when(h.last_seen_ms/1000):''}>
+              {h.last_seen_ms?(h.online?new Date(h.last_seen_ms).toLocaleTimeString('en-GB'):when(h.last_seen_ms/1000)):'—'}
             </div>
-          </dl>
-
-          {#if h.id !== 'local'}
-            <div class="host-actions flex items-center gap-1.5">
-              {#if rec?.mode === 'ssh' && rec.address}
-                <button type="button" disabled={testing[h.id]} onclick={() => retestHost(h.id)}
-                  class="btn-ghost test-host" title={i18n.t(testing[h.id] ? 'hosts.testing' : 'hosts.test')}>
-                  {#if testing[h.id]}<Loader2 size={14} class="animate-spin" />
-                  {:else}<Plug size={15} class="test-icon" />{/if}
-                  <span>{i18n.t(testing[h.id] ? 'hosts.testing' : 'hosts.test')}</span>
+            <div class="actions monitor-line justify-end !gap-1">
+              <button class="icon-control" title={tr('告警与通知','Alerts & notifications')+' '+host(h.id)}
+                onclick={()=>store.showSettings('rules',h.id)}><SlidersHorizontal size={15}/></button>
+              {#if h.mode==='ssh' && records[h.id]?.address}
+                <button class="icon-control px-2 text-xs" disabled={testing[h.id]} onclick={()=>retest(h.id)}
+                  aria-label={i18n.t('hosts.test')+' '+host(h.id)} title={i18n.t('hosts.test')}>
+                  {#if testing[h.id]}<Loader2 size={14} class="animate-spin"/>{:else}<Plug size={14}/>{/if}
+                  <span>{tr('测试','Test')}</span>
                 </button>
               {/if}
-              <button type="button" onclick={() => removeHost(h.id)} class="icon-control hover:!text-[var(--crit)]"
-                title={i18n.t('common.delete') + ' ' + h.name}>
-                <Trash2 size={15} />
-              </button>
-            </div>
-          {/if}
-          {#if fb}
-            <p class="col-span-full wrap-anywhere text-[12px]" role="status" style:color={fb.ok ? 'var(--ok)' : 'var(--crit)'}>
-              {#if fb.ok}
-                {i18n.t('hosts.test_ok')} ({fb.latency_ms} ms){#if fb.detail} · {fb.detail}{/if}
-              {:else}
-                {i18n.t('hosts.test_fail')} {fb.error ?? ''}
+              {#if h.id!=='local'}
+                <button class="icon-control" title={i18n.t('common.delete')+' '+h.name} onclick={()=>removing=h.id}><Trash2 size={15}/></button>
               {/if}
-            </p>
-          {/if}
-        </div>
-      {:else}
-        <p class="secondary p-[var(--panel-inset)]">{i18n.t('common.collecting')}</p>
-      {/each}
-    </div>
-  </section>
-
-  <div class="panel-grid" bind:this={alerts}>
+            </div>
+            {#if fb}
+              <p class="monitor-note col-span-full wrap-anywhere" role="status" style:color={fb.ok?'var(--ok)':'var(--crit)'}>
+                {fb.ok ? i18n.t('hosts.test_ok')+' · '+fb.latency_ms+' ms · '+(fb.detail??'') : i18n.t('hosts.test_fail')+' '+(fb.error??'')}
+              </p>
+            {/if}
+          </div>
+        {:else}<p class="monitor-empty">{tr('没有符合条件的主机','No matching hosts')}</p>{/each}
+      </div>
+    </section>
+  {:else}
     <section class="card overflow-hidden">
-      <div class="card-header">
-        <h2>{i18n.t('alerts.rules')}</h2>
-        <span class="secondary num">{store.alertRules.length || i18n.t('alerts.none_rules')}</span>
-      </div>
-      {#if ruleError}<p role="alert" class="error">{ruleError}</p>{/if}
-      {#if store.alertRules.length}
-        <div class="divide-y divide-[var(--border)] border-b border-[var(--border)]">
-          {#each store.alertRules as r (r.id)}
-            {@const label = metrics.find((metric) => metric.value === r.metric)?.label ?? r.metric}
-            <div class="flex items-center justify-between gap-2 px-[var(--panel-inset)] py-3">
-              <div class="min-w-0 wrap-anywhere">
-                <p class="text-[13px] font-semibold">{r.name}</p>
-                <span class="secondary num">{label} ≥ {r.threshold} · {r.duration_s} s</span>
-              </div>
-              <button type="button" onclick={() => deleteRule(r.id)} title={i18n.t('common.delete') + ' ' + r.name}
-                class="icon-control hover:!text-[var(--crit)]">
-                <Trash2 size={15} />
-              </button>
-            </div>
-          {/each}
+      <header class="card-header">
+        <div class="monitor-line">
+          <NotificationIcon />
+          <h2>{tr('告警事件','Incidents')}</h2>
+          <span class="tag num" class:tag-crit={store.hasCriticalAlerts}
+            class:tag-warn={store.activeAlerts.length > 0 && !store.hasCriticalAlerts}
+            class:tag-neutral={!store.activeAlerts.length}>{store.activeAlerts.length}</span>
         </div>
-      {/if}
-
-      <form onsubmit={addRule} class="rule-form">
-        <label class="col-span-full">
-          {i18n.lang === 'zh' ? '规则名称' : 'Rule name'}
-          <input bind:value={ruleName} required disabled={saving} class="field"
-            placeholder={i18n.lang === 'zh' ? '例如 GPU 过热' : 'e.g. GPU overheating'} />
-        </label>
-        <div class="metric">
-          <span aria-hidden="true">{metricLabel}</span>
-          <GlassSelect label={metricLabel} value={ruleMetric} options={metrics}
-            onChange={(next) => (ruleMetric = next)} labelHidden />
+        <div class="monitor-line event-controls">
+          <GlassButton label={i18n.t('alerts.rules')} onclick={()=>store.showSettings('rules')}/>
+          <GlassSegments label={tr('事件范围','Event history')} value={history?'history':'active'}
+            options={periods} size="sm" onChange={v=>history=v==='history'} />
+          <div class="panel-search"><GlassFilter label={tr('搜索事件','Search incidents')} bind:value={query}/></div>
         </div>
-        <label>
-          {thresholdLabel}
-          <input type="number" required step="any" bind:value={ruleThreshold} disabled={saving} class="field num" />
-        </label>
-        <label class="col-span-full">
-          {i18n.lang === 'zh' ? 'Webhook 通知地址（可选）' : 'Webhook URL (optional)'}
-          <input bind:value={ruleWebhook} disabled={saving} title={i18n.t('alerts.webhook')} placeholder="https://" class="field" />
-        </label>
-        <div class="col-span-full mt-1 flex flex-wrap items-center justify-between gap-2">
-          <span class="secondary">{i18n.lang === 'zh' ? '所有主机 · 持续 20 秒触发' : 'All hosts · Trigger after 20 s'}</span>
-          <button type="submit" disabled={saving || !ruleName.trim()} class="btn-primary">
-            {#if saving}<Loader2 size={14} class="animate-spin" />{:else}<Plus size={14} />{/if}
-            {i18n.t('alerts.add')}
-          </button>
-        </div>
-      </form>
-    </section>
-
-    <section class="card events overflow-hidden">
-      <div class="card-header">
-        <h2>{i18n.t('alerts.events')}</h2>
-        <span class="secondary num">{store.alertEvents.length}</span>
-      </div>
-      {#if store.alertEvents.length === 0}
-        <div class="empty">
-          <BellOff size={26} strokeWidth={1.5} />
-          <strong>{i18n.lang === 'zh' ? '暂无告警记录' : 'No recent alerts'}</strong>
-          <span>{i18n.lang === 'zh' ? '告警触发或恢复后，记录会显示在这里。' : 'Alerts and recoveries will appear here.'}</span>
+      </header>
+      {#each events as e (e.id)}
+        <div class="monitor-row event">
+          <span class="tag" class:tag-ok={e.severity==='resolved'} class:tag-warn={e.severity==='warn'} class:tag-crit={e.severity==='crit'}>
+            {e.severity==='resolved'?tr('已恢复','Resolved'):e.severity==='warn'?tr('警告','Warning'):tr('严重','Critical')}
+          </span>
+          <div class="min-w-0 flex-1 wrap-anywhere">
+            <button class="monitor-link text-left" onclick={()=>details=e}>{e.rule_name}</button>
+            {#if e.one_shot}<span class="monitor-note ml-2">{tr('单次事件','One-time event')}</span>{/if}
+            <button class="monitor-link ml-2 !text-[var(--accent)]" disabled={!store.fleet.some(h=>h.id===e.host_id)} onclick={()=>inspect(e.host_id)}>{host(e.host_id)}</button>
+            <p class="monitor-note">{e.subject && !e.message.includes(e.subject)?e.subject+' · ':''}{e.message}</p>
+          </div>
+          <div class="monitor-note num text-right">
+            {when(e.ts)}
+            {#if e.severity==='resolved' && e.started_at}<p>{tr('持续','Duration')} {elapsed(e.ts-e.started_at)}</p>{/if}
+            <button class="monitor-link !text-[var(--nav-active)]" onclick={()=>details=e}>{tr('查看详情','Details')}</button>
+          </div>
         </div>
       {:else}
-        <div class="event-list divide-y divide-[var(--border)] overflow-y-auto">
-          {#each store.alertEvents as ev}
-            <div class="wrap-anywhere px-[var(--panel-inset)] py-3 text-[13px]">
-              <div class="flex flex-wrap items-center gap-2">
-                {#if ev.severity === 'resolved'}
-                  <span class="tag tag-ok">{i18n.lang === 'zh' ? '已恢复' : 'Resolved'}</span>
-                {:else if ev.severity === 'warn'}
-                  <span class="tag tag-warn">{i18n.lang === 'zh' ? '警告' : 'Warning'}</span>
-                {:else}
-                  <span class="tag tag-crit">{i18n.lang === 'zh' ? '严重' : 'Critical'}</span>
-                {/if}
-                <span class="font-semibold">{ev.rule_name}</span>
-                <span class="secondary num ml-auto" title={new Date(ev.ts * 1000).toLocaleString()}>
-                  {fmtRelativeTime(ev.ts)}{i18n.lang === 'zh' ? ' 前' : ' ago'}
-                </span>
-              </div>
-              <p class="mt-1.5 text-[var(--ink-secondary)]">{ev.message}</p>
-            </div>
-          {/each}
+        <div class="monitor-empty">
+          <CircleCheck size={26} class="text-[var(--ok)]"/>
+          <strong>{query?tr('没有匹配的事件','No matching events'):history?tr('暂无历史记录','No events yet'):tr('当前没有告警','No active alerts')}</strong>
         </div>
-      {/if}
+      {/each}
     </section>
-  </div>
+  {/if}
+  {#if details}
+    <IncidentDetails event={details} close={()=>details=null}/>
+  {/if}
+  {#if removing}
+    <Modal title={tr('移除主机','Remove host')} {busy} close={()=>removing=''}>
+      <p class="monitor-body">{tr('停止监控并移除','Stop monitoring and remove')} {host(removing)}?</p>
+      <footer>
+        <GlassButton label={i18n.t('common.cancel')} disabled={busy} onclick={()=>removing=''} />
+        <GlassButton tone="danger" label={i18n.t('common.delete')} disabled={busy} onclick={remove} />
+      </footer>
+    </Modal>
+  {/if}
 </div>
 
 <style>
-  .secondary, .host-vitals dt {
-    color: var(--ink-muted);
-    font-size: 12px;
+  .fleet-controls,.event-controls{gap:12px}
+  .fleet-controls .panel-search,.event-controls .panel-search{flex:1 1 12rem;max-width:16rem}
+  .fleet-list{container:fleet / inline-size}
+  @container workspace (width < 56rem){
+    .fleet-controls{width:100%}
+    .fleet-controls .panel-search{max-width:none;flex-basis:9rem;min-width:min(100%,9rem)}
   }
-
-  .error {
-    padding: 10px var(--panel-inset);
-    font-size: 13px;
-    color: var(--crit);
-    background: var(--crit-soft);
-    overflow-wrap: anywhere;
+  @container workspace (width < 39rem){
+    .fleet-controls{display:grid;grid-template-columns:auto minmax(0,1fr)}
+    .fleet-controls .panel-search{min-width:0}
+    .fleet-buttons{grid-column:1/-1;justify-content:end}
+    .event-controls{width:100%}
+    .event-controls .panel-search{max-width:none;min-width:110px;flex-basis:110px}
   }
-
-  .host-list { container: hosts / inline-size; }
-
-  .host-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 19rem;
-    align-items: center;
-    gap: 10px 16px;
-    padding: 14px var(--panel-inset);
+  .fleet-row{display:grid;align-items:center;gap:8px 20px;grid-template-columns:minmax(150px,1.5fr) minmax(110px,1fr) repeat(2,minmax(90px,1fr)) 42px 86px 136px}
+  .fleet-row .stat{display:flex;align-items:center;gap:5px}
+  .stat small{display:none}
+  .meter{display:flex;align-items:center;gap:12px;width:100%;font-size:13px}
+  .meter span{min-width:34px}
+  .meter i{height:4px;background:var(--border);width:min(100%,96px);border-radius:4px;overflow:hidden}
+  .meter b{display:block; height:100%;background:var(--chart-1);border-radius:4px}
+  .stat:nth-child(4) .meter b{background:var(--chart-2)}
+  .event{display:flex;gap:12px;align-items:baseline}
+  @container fleet (width < 55rem) {
+    .fleet-row{grid-template-columns:minmax(125px,1.5fr) minmax(92px,1fr) 54px 54px 36px 108px;gap:8px}
+    .meter i,.contact,.actions span{display:none}
   }
-
-  .availability {
-    width: 7px;
-    height: 7px;
-    flex-shrink: 0;
-    border-radius: 50%;
-    background: var(--ink-muted);
+  @container fleet (width < 36rem) {
+    .fleet-row{grid-template-columns:1fr 1fr auto;gap:8px}
+    .monitor-head{display:none}
+    .stat{grid-row:2}
+    .stat small{display:inline;flex:none;white-space:nowrap;color:var(--ink-muted)}
+    .meter{width:auto}
+    .actions{grid-column:3;grid-row:1}
   }
-
-  .online { background: var(--ok-dot); }
-
-  .host-vitals {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    text-align: right;
-  }
-  .host-vitals dd { font-size: 15px; font-weight: 600; }
-  .host-actions { justify-self: end; }
-
-  .jump-to-alerts, .short-import, .test-host :global(.test-icon) { display: none; }
-
-  @container workspace (min-width: 64rem) {
-    .many-hosts {
-      display: grid;
-      grid-template-columns: minmax(0, 1.55fr) minmax(22rem, 1fr);
-      align-items: start;
-      gap: var(--app-gutter);
-    }
-    .many-hosts .panel-grid {
-      grid-template-columns: minmax(0, 1fr);
-      margin: 0;
-    }
-  }
-
-  @container workspace (width < 64rem) {
-    .many-hosts .jump-to-alerts { display: inline-flex; }
-  }
-
-  @container workspace (max-width: 26rem) {
-    .short-import { display: inline; }
-    .full-import { display: none; }
-    .import-hosts { padding-inline: 8px; }
-  }
-
-  @container hosts (width >= 34rem) {
-    .host-list:has(.host-actions) .host-row {
-      grid-template-columns: minmax(0, 1fr) 13rem 8.5rem;
-    }
-  }
-
-  @container hosts (width < 34rem) {
-    .host-row { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
-    .host-vitals { grid-row: 2; grid-column: 1 / -1; text-align: left; }
-    .host-vitals > div { display: flex; align-items: baseline; gap: 6px; }
-    .host-vitals dd { font-size: 13px; }
-  }
-
-  @container hosts (max-width: 25rem) {
-    .test-host { padding: 8px; }
-    .test-host :global(.test-icon) { display: block; }
-    .test-host span { display: none; }
-  }
-
-  .rule-form {
-    display: grid;
-    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
-    gap: 14px 10px;
-    padding: var(--panel-inset);
-  }
-
-  .rule-form label, .metric {
-    display: grid;
-    min-width: 0;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--ink-secondary);
-    font-weight: 500;
-  }
-
-  .rule-form input {
-    height: 40px;
-    min-width: 0;
-    color: var(--ink);
-    font-weight: 400;
-  }
-
-  .events {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .event-list { max-height: min(60vh, 38rem); }
-
-  .empty {
-    display: flex;
-    flex: 1;
-    min-height: 160px;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: var(--panel-inset);
-    color: var(--ink-muted);
-    font-size: 13px;
-    text-align: center;
-  }
-  .empty strong { color: var(--ink); font-size: 15px; font-weight: 600; }
+  @container workspace (width < 36rem){.event{flex-wrap:wrap}.event>div:last-child{width:100%;text-align:left}}
 </style>

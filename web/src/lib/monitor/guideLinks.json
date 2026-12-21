@@ -1,0 +1,6 @@
+{
+  "feishu": "https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN",
+  "telegram": "https://core.telegram.org/bots/tutorial",
+  "botfather": "https://t.me/BotFather",
+  "webhook": "https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.webhook/workflow-development/"
+}

@@ -118,7 +118,7 @@
           {#if cacheBytes > 0}{i18n.lang === 'zh' ? '缓存' : 'Cache'} {fmtBytes(cacheBytes)} · {/if}Swap {fmtBytes(snap.memory.swap_total_bytes)}
         </div>
         <button type="button" onclick={() => store.setTab('storage')}>
-          <strong>{i18n.t('system.mounts')} · {storagePct.toFixed(0)}%</strong>
+          <strong>{i18n.t('system.mounts')} · {totalStorage > 0 ? storagePct.toFixed(0) + '%' : '—'}</strong>
           {totalStorage > 0 ? `${fmtBytes(usedStorage)} / ${fmtBytes(totalStorage)}` : `${snap.physical_disks.length} disks`}
         </button>
         <div>
@@ -281,7 +281,7 @@
         {#if !snap.docker.available || snap.docker.items.length === 0}
           <div class="flex min-h-36 flex-col items-center justify-center gap-2 px-5 text-center text-[13px] text-[var(--ink-muted)]">
             <Box size={25} strokeWidth={1.5} />
-            {i18n.t('containers.empty')}
+            {i18n.t(snap.collection_issues?.some(i => i.source === 'docker') ? 'probe.empty' : 'containers.empty')}
           </div>
         {:else}
           <div class="divide-y divide-[var(--border)]">

@@ -4,17 +4,17 @@
 //! full network + listening ports (`ss`), rich Docker inspect/stats + remote control/logs,
 //! on-demand directory scanner (`du -x`), and Python-free OpenWrt `ubus` probing.
 
-use crate::storage::PendingSample;
 use crate::AppState;
-use anyhow::{anyhow, Result};
+use crate::storage::PendingSample;
+use anyhow::{Result, anyhow};
 use chrono::Utc;
 use futures_util::Stream;
 use lumen_collector::disk_io::DiskIoCollector;
 use lumen_core::{
-    is_virtual_mount, ContainerItem, CpuSnapshot, DiskIoSnapshot, DiskScanEntry, DiskScanResult,
-    DockerSnapshot, GpuDevice, HostMode, HostRecord, HostSnapshot, HostTestResult,
+    CollectionIssue, CollectionSource, ContainerItem, CpuSnapshot, DiskIoSnapshot, DiskScanEntry,
+    DiskScanResult, DockerSnapshot, GpuDevice, HostMode, HostRecord, HostSnapshot, HostTestResult,
     ListeningPort, MemorySnapshot, MountUsage, NetIface, NetworkSnapshot, PhysicalDisk,
-    ProcessItem, StreamEvent,
+    ProcessItem, StreamEvent, is_virtual_mount,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -58,6 +58,7 @@ json_add_string cpu_end "$cpu_end"
 json_add_int cores "$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
 json_add_string arch "$(uname -m 2>/dev/null)"
 json_add_string kernel "$(uname -r 2>/dev/null)"
+json_add_string boot_id "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 json_add_string devices "$(ubus -S -t 3 call network.device status 2>/dev/null)"
 json_add_string interfaces "$(ubus -S -t 3 call network.interface dump 2>/dev/null)"
 json_add_string disks "$(df -kPT 2>/dev/null)"
@@ -100,8 +101,45 @@ grep '^cpu' /proc/stat 2>/dev/null
 
 echo "===MEM==="
 cat /proc/meminfo 2>/dev/null
+echo "===BOOT_ID==="
+cat /proc/sys/kernel/random/boot_id 2>/dev/null
+echo "===ROOT_MODE==="
+awk '$5=="/" {split($6,a,","); print a[1]; exit}' /proc/self/mountinfo 2>/dev/null
+
+# Keep the core sample ahead of slow device and service calls. Isolate each
+# optional group, including its children, and never pass stderr to the UI.
+limit=
+if timeout -k 1 1 true >/dev/null 2>&1; then
+  limit='timeout -k 1'
+elif timeout 1 true >/dev/null 2>&1; then
+  limit=timeout
+fi
+probe() {
+  section=$1
+  seconds=$2
+  shift 2
+  if [ -n "$limit" ]; then
+    $limit "$seconds" "$@" 2>/dev/null
+  else
+    "$@" 2>/dev/null
+  fi
+  case $? in
+    0) return ;;
+    124|137|143) reason=timeout ;;
+    *) reason=failed ;;
+  esac
+  printf '\n===ISSUE_%s===\n%s\n' "$section" "$reason"
+}
+
+# KERNEL_PROBE
+echo "===DISKSTATS==="
+probe DISKSTATS 2 cat /proc/diskstats
+
+echo "===NET==="
+probe NET 2 cat /proc/net/dev
 
 echo "===TEMP==="
+probe TEMP 2 sh -s <<'TEMP'
 for hw in /sys/class/hwmon/hwmon*; do
   n=$(cat "$hw/name" 2>/dev/null)
   case "$n" in
@@ -114,8 +152,10 @@ done
 for s in /sys/class/thermal/thermal_zone*/temp; do
   if [ -r "$s" ]; then cat "$s"; break; fi
 done
+TEMP
 
 echo "===PROCS==="
+probe PROCS 2 sh -s <<'PROCS'
 list_procs() {
   LC_ALL=C ps -eo pid=,user:20=,pcpu=,pmem=,rss=,stat=,etimes=,comm=,args= --sort="$1" 2>/dev/null ||
     LC_ALL=C ps -eo pid=,user:20=,pcpu=,pmem=,rss=,stat=,comm=,args= --sort="$1" 2>/dev/null
@@ -123,18 +163,17 @@ list_procs() {
 list_procs -pcpu | head -n 30
 echo "---MEMPROCS---"
 list_procs -rss | head -n 20
+PROCS
 
 echo "===DF==="
-df -PTk 2>/dev/null | tail -n +2
+probe DF 2 df -PTk
 
 echo "===LSBLK==="
-lsblk -b -P -o NAME,TYPE,SIZE,MODEL,TRAN,ROTA,SERIAL,MOUNTPOINT,PKNAME 2>/dev/null || true
+if command -v lsblk >/dev/null 2>&1; then
+  probe LSBLK 2 lsblk -b -P -o NAME,TYPE,SIZE,MODEL,TRAN,ROTA,SERIAL,MOUNTPOINT,PKNAME
+fi
 
-echo "===DISKSTATS==="
-cat /proc/diskstats 2>/dev/null
-
-echo "===NET==="
-cat /proc/net/dev 2>/dev/null | tail -n +3
+probe NET 2 sh -s <<'NET'
 echo "===NET_IP==="
 ip -o addr show 2>/dev/null || true
 echo "===NET_LINK==="
@@ -150,26 +189,32 @@ for f in /sys/class/net/*/speed; do
   v=$(cat "$f" 2>/dev/null)
   [ -n "$v" ] && echo "$d=$v"
 done
+exit 0
+NET
 echo "===PORTS==="
-ss -tulnpH 2>/dev/null | head -n 60 || true
+if command -v ss >/dev/null 2>&1; then
+  probe PORTS 2 ss -tulnpH | awk '/^===ISSUE_PORTS===$/{issue=1} NR<=60 || issue'
+fi
 
 echo "===DOCKER==="
 if command -v docker >/dev/null 2>&1; then
-  docker version --format 'VER:{{.Server.Version}}' 2>/dev/null || true
-  docker ps -a --no-trunc --format 'PS:{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.Ports}}' 2>/dev/null || true
-  cids=$(docker ps -aq 2>/dev/null)
+  probe DOCKER 4 sh -s <<'DOCKER'
+  docker version --format 'VER:{{.Server.Version}}' || exit 1
+  docker ps -a --no-trunc --format 'PS:{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.Ports}}' || exit 1
+  cids=$(docker ps -aq) || exit 1
   if [ -n "$cids" ]; then
     docker inspect --format 'INS:{{.Id}}|{{.Created}}|{{.State.StartedAt}}|{{.State.FinishedAt}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.HostConfig.RestartPolicy.Name}}|{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' $cids 2>/dev/null || true
   fi
-  rcids=$(docker ps -q 2>/dev/null)
+  rcids=$(docker ps -q) || exit 1
   if [ -n "$rcids" ]; then
-    docker stats --no-stream --no-trunc --format 'MET:{{.ID}}|{{.CPUPerc}}|{{.MemUsage}}' $rcids 2>/dev/null || true
+    docker stats --no-stream --no-trunc --format 'MET:{{.ID}}|{{.CPUPerc}}|{{.MemUsage}}' $rcids || exit 1
   fi
+DOCKER
 fi
 
 echo "===GPU_NVML==="
-if command -v python3 >/dev/null 2>&1; then
-python3 - <<'PY' 2>/dev/null || true
+if [ -e /dev/nvidiactl ] || [ -d /proc/driver/nvidia/gpus ] || [ -e /dev/dxg ] || command -v nvidia-smi >/dev/null 2>&1; then
+probe GPU_NVML 4 python3 - <<'PY'
 import ctypes, json, os
 
 def load_nvml():
@@ -182,7 +227,7 @@ def load_nvml():
 
 lib = load_nvml()
 if lib is None or lib.nvmlInit_v2() != 0:
-    raise SystemExit(0)
+    raise SystemExit(1)
 
 class Mem(ctypes.Structure):
     _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
@@ -274,7 +319,7 @@ drv = drv_buf.value.decode() if lib.nvmlSystemGetDriverVersion(drv_buf, 80) == 0
 count = ctypes.c_uint(0)
 if lib.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
     lib.nvmlShutdown()
-    raise SystemExit(0)
+    raise SystemExit(1)
 
 gpus = []
 for idx in range(count.value):
@@ -336,6 +381,8 @@ for idx in range(count.value):
 
 lib.nvmlShutdown()
 print(json.dumps(gpus))
+if len(gpus) < count.value:
+    raise SystemExit(1)
 PY
 fi
 echo "===END==="
@@ -455,7 +502,7 @@ async fn run_ssh_script(
         run_ssh_script_without_deadline(address, ssh_key_path, remote_cmd, stdin_script),
     )
     .await
-    .map_err(|_| anyhow!("SSH timed out after {timeout_s}s"))?
+    .map_err(|err| anyhow!(err).context(format!("SSH timed out after {timeout_s}s")))?
 }
 
 async fn run_ssh_script_without_deadline(
@@ -464,6 +511,20 @@ async fn run_ssh_script_without_deadline(
     remote_cmd: &str,
     stdin_script: &str,
 ) -> Result<(String, u32)> {
+    let mut out = Vec::new();
+    let ms = run_ssh_into(address, ssh_key_path, remote_cmd, stdin_script, &mut out).await?;
+    Ok((String::from_utf8_lossy(&out).into_owned(), ms))
+}
+
+// Drain stdout as the remote script runs. The Linux poller can retain complete
+// sections on deadline even on minimal distributions without GNU timeout.
+async fn run_ssh_into(
+    address: &str,
+    ssh_key_path: Option<&str>,
+    remote_cmd: &str,
+    stdin_script: &str,
+    out: &mut Vec<u8>,
+) -> Result<u32> {
     let start = Instant::now();
     let mut cmd = build_ssh_command(address, ssh_key_path)?;
     cmd.arg(remote_cmd);
@@ -472,13 +533,21 @@ async fn run_ssh_script_without_deadline(
         .stderr(Stdio::piped());
 
     let mut child = spawn_ssh(cmd)?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("Missing stdin pipe"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("Missing stdout pipe"))?;
+    let send = async move {
         let lf_script = stdin_script.replace("\r\n", "\n");
         let _ = stdin.write_all(lf_script.as_bytes()).await;
-        drop(stdin);
-    }
-
-    let output = child.wait_with_output().await?;
+    };
+    let (_, read, result) = tokio::join!(send, stdout.read_to_end(out), child.wait_with_output());
+    read?;
+    let output = result?;
 
     let elapsed_ms = start.elapsed().as_millis() as u32;
     if !output.status.success() {
@@ -489,7 +558,7 @@ async fn run_ssh_script_without_deadline(
             err
         }));
     }
-    Ok((String::from_utf8_lossy(&output.stdout).to_string(), elapsed_ms))
+    Ok(elapsed_ms)
 }
 
 pub async fn test_ssh_connection(address: &str, ssh_key_path: Option<&str>) -> HostTestResult {
@@ -509,8 +578,16 @@ pub async fn test_ssh_connection_timeout(
                     kv.insert(k.trim(), v.trim().to_string());
                 }
             }
-            let os_id = kv.get("OS_ID").cloned().unwrap_or_default().to_ascii_lowercase();
-            let os_like = kv.get("OS_LIKE").cloned().unwrap_or_default().to_ascii_lowercase();
+            let os_id = kv
+                .get("OS_ID")
+                .cloned()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let os_like = kv
+                .get("OS_LIKE")
+                .cloned()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let has_ubus = kv.get("HAS_UBUS").map(|s| s == "1").unwrap_or(false);
             let os_family = if os_id.contains("openwrt")
                 || os_id.contains("immortalwrt")
@@ -633,7 +710,10 @@ pub async fn remote_disk_scan(
     target_path: &str,
 ) -> Result<DiskScanResult> {
     let clean = target_path.trim();
-    if !clean.starts_with('/') || clean.contains('\'') || clean.contains('\n') || clean.contains('\0')
+    if !clean.starts_with('/')
+        || clean.contains('\'')
+        || clean.contains('\n')
+        || clean.contains('\0')
     {
         return Err(anyhow!("Invalid remote scan path"));
     }
@@ -669,7 +749,9 @@ exit 0
         let Some(sz_s) = parts.next() else { continue };
         let Some(kind) = parts.next() else { continue };
         let Some(path) = parts.next() else { continue };
-        let Ok(size_bytes) = sz_s.trim().parse::<u64>() else { continue };
+        let Ok(size_bytes) = sz_s.trim().parse::<u64>() else {
+            continue;
+        };
         let name = path
             .trim_end_matches('/')
             .rsplit('/')
@@ -718,15 +800,12 @@ fn validate_container_id(id: &str) -> Result<()> {
 }
 
 /// Background poller loop for all SSH-managed hosts.
-pub async fn run_ssh_poller(
-    state: Arc<AppState>,
-    period: Duration,
-    cancel: CancellationToken,
-) {
+pub async fn run_ssh_poller(state: Arc<AppState>, period: Duration, cancel: CancellationToken) {
     let host_states: Arc<Mutex<HashMap<String, PerHostState>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -744,26 +823,33 @@ pub async fn run_ssh_poller(
                     .filter(|h| h.mode == HostMode::Ssh && h.address.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
                     .collect();
 
-                if ssh_hosts.is_empty() {
-                    continue;
-                }
-
-                let mut handles = Vec::with_capacity(ssh_hosts.len());
+                // A slow probe must not delay the next tick for other hosts.
+                running.retain(|_, task| !task.is_finished());
                 for host in ssh_hosts {
+                    if running.contains_key(&host.id) {
+                        continue;
+                    }
                     let st = state.clone();
                     let hs = host_states.clone();
                     let cancel = cancel.clone();
-                    handles.push(tokio::spawn(async move {
+                    running.insert(host.id.clone(), tokio::spawn(async move {
                         // Dropping the poll also drops its kill-on-drop SSH child.
                         cancel.run_until_cancelled(poll_one_ssh_host(st, hs, host)).await;
                     }));
                 }
-                for h in handles {
-                    let _ = h.await;
-                }
             }
         }
     }
+    for task in running.into_values() {
+        let _ = task.await;
+    }
+}
+
+async fn ssh_responds(address: &str, key: Option<&str>) -> bool {
+    // Require a reply from the remote shell, not just an open TCP connection.
+    run_ssh_script(address, key, "echo LUMEN_SSH_OK", "", 6)
+        .await
+        .is_ok_and(|(out, _)| out.lines().any(|line| line.trim() == "LUMEN_SSH_OK"))
 }
 
 async fn poll_one_ssh_host(
@@ -792,23 +878,49 @@ async fn poll_one_ssh_host(
         .unwrap_or("linux")
         .to_ascii_lowercase();
 
+    let mut kernel = None;
     let res = if family == "openwrt" {
         poll_openwrt(&host, address, host.ssh_key_path.as_deref(), &host_states).await
     } else {
-        poll_linux(&host, address, host.ssh_key_path.as_deref(), &host_states).await
+        let inspect = state.storage.rules_for(&host.id).is_ok_and(|rules| {
+            rules
+                .iter()
+                .any(|r| r.metric == "kernel_event" && r.enabled)
+        });
+        poll_linux(
+            &host,
+            address,
+            host.ssh_key_path.as_deref(),
+            &host_states,
+            inspect,
+            &mut kernel,
+        )
+        .await
     };
+
+    // A late device timeout must not discard an already completed journal read.
+    let rules = state.storage.rules_for(&host.id).unwrap_or_default();
+    if let Some(batch) = kernel {
+        for ev in state.alerts.record_kernel(&host.id, &rules, batch) {
+            let _ = state.events.send(StreamEvent::Alert(ev));
+        }
+    }
+    // Only apply connection backoff when both telemetry and a minimal SSH check
+    // fail. Never persist a heartbeat or evaluate alert thresholds against it.
+    let reachable = res.is_ok()
+        || (!session_ending() && ssh_responds(address, host.ssh_key_path.as_deref()).await);
+    if reachable {
+        let mut map = host_states.lock().expect("ssh state lock");
+        let st = map.entry(host.id.clone()).or_default();
+        if st.failures > 0 {
+            info!(host = %host.id, "SSH host recovered");
+        }
+        st.failures = 0;
+        st.next_try = None;
+    }
 
     match res {
         Ok(snap) => {
-            {
-                let mut map = host_states.lock().expect("ssh state lock");
-                let st = map.entry(host.id.clone()).or_default();
-                if st.failures > 0 {
-                    info!(host = %host.id, "SSH host recovered");
-                }
-                st.failures = 0;
-                st.next_try = None;
-            }
             let pending = PendingSample {
                 host_id: snap.host_id.clone(),
                 point: snap.to_metric_point(),
@@ -818,25 +930,46 @@ async fn poll_one_ssh_host(
             };
             let _ = state.write_tx.try_send(pending);
 
-            let rules = state.storage.list_alert_rules().unwrap_or_default();
-            for ev in state.alerts.evaluate(&snap, &rules, &state.storage) {
+            for ev in state.alerts.evaluate(&snap, &rules) {
                 let _ = state.events.send(StreamEvent::Alert(ev));
             }
 
             state.ring.push_snapshot(snap.clone(), HostMode::Ssh);
             let _ = state.events.send(StreamEvent::Snapshot(snap));
-            let _ = state.events.send(StreamEvent::Fleet(
-                state.ring.fleet_summaries(Utc::now().timestamp_millis()),
-            ));
+        }
+        Err(err) if reachable => {
+            let issue = if err.is::<tokio::time::error::Elapsed>() {
+                CollectionIssue::Timeout(CollectionSource::System)
+            } else {
+                CollectionIssue::Failed(CollectionSource::System)
+            };
+            debug!(host = %host.id, %err, "SSH responded but telemetry failed");
+            state
+                .ring
+                .record_ssh_contact(&host.id, Utc::now().timestamp_millis(), issue);
         }
         // Session shutdown isn't a host failure. Don't back off if the user cancels it.
-        Err(_) if session_ending() => {}
+        Err(_) if session_ending() => return,
         Err(err) => {
             let failures = {
                 let mut map = host_states.lock().expect("ssh state lock");
                 let st = map.entry(host.id.clone()).or_default();
                 st.failures = st.failures.saturating_add(1);
-                let delay = Duration::from_secs((10_u64 << st.failures.min(4)).min(120));
+                // Retry transient failures promptly without hammering invalid credentials.
+                let reason = err.to_string().to_ascii_lowercase();
+                let auth = [
+                    "permission denied",
+                    "host key verification",
+                    "authentication failed",
+                    "remote host identification has changed",
+                ]
+                .iter()
+                .any(|s| reason.contains(s));
+                let delay = Duration::from_secs(if auth {
+                    (10_u64 << st.failures.min(4)).min(120)
+                } else {
+                    12
+                });
                 st.next_try = Some(Instant::now() + delay);
                 st.failures
             };
@@ -845,8 +978,12 @@ async fn poll_one_ssh_host(
             } else {
                 debug!(host = %host.id, failures, %err, "SSH host still unreachable");
             }
+            return;
         }
     }
+    let _ = state.events.send(StreamEvent::Fleet(
+        state.ring.fleet_summaries(Utc::now().timestamp_millis()),
+    ));
 }
 
 async fn poll_openwrt(
@@ -860,10 +997,7 @@ async fn poll_openwrt(
     let board: Value = serde_json::from_str(raw["board"].as_str().unwrap_or("{}"))?;
     let info: Value = serde_json::from_str(raw["info"].as_str().unwrap_or("{}"))?;
 
-    let hostname = board["hostname"]
-        .as_str()
-        .unwrap_or(&host.name)
-        .to_string();
+    let hostname = board["hostname"].as_str().unwrap_or(&host.name).to_string();
     let release = &board["release"];
     let os_name = release["description"]
         .as_str()
@@ -951,6 +1085,9 @@ async fn poll_openwrt(
         hostname,
         os_name,
         os_family: "openwrt".into(),
+        boot_id: raw["boot_id"].as_str().map(str::to_owned),
+        root_read_only: None,
+        collection_issues: vec![],
         arch,
         kernel,
         machine_model,
@@ -998,9 +1135,102 @@ async fn poll_linux(
     address: &str,
     ssh_key: Option<&str>,
     host_states: &Arc<Mutex<HashMap<String, PerHostState>>>,
+    inspect: bool,
+    kernel: &mut Option<Option<crate::diagnostics::KernelBatch>>,
 ) -> Result<HostSnapshot> {
-    let (out, _) = run_ssh_script(address, ssh_key, "sh -s", LINUX_PROBE_SCRIPT, 16).await?;
-    let sections = split_sections(&out);
+    let script;
+    let probe = if inspect {
+        script = LINUX_PROBE_SCRIPT.replace(
+            "# KERNEL_PROBE",
+            concat!(
+                "echo '===KERNEL==='\nprobe KERNEL 2 python3 - <<'LUMEN_KERNEL'\n",
+                include_str!("kernel_probe.py"),
+                "\nLUMEN_KERNEL\n"
+            ),
+        );
+        &script
+    } else {
+        LINUX_PROBE_SCRIPT
+    };
+    let mut out = Vec::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(16),
+        run_ssh_into(address, ssh_key, "sh -s", probe, &mut out),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&out);
+    if inspect {
+        *kernel = Some(
+            text.split_once("\n===KERNEL===\n")
+                .and_then(|(_, rest)| rest.lines().next())
+                .and_then(|line| serde_json::from_str(line).ok()),
+        );
+    }
+    match result {
+        Ok(exit) => {
+            exit?;
+            parse_linux_snapshot(host, &text, false, host_states)
+        }
+        Err(elapsed) => {
+            parse_linux_snapshot(host, &text, true, host_states).map_err(|_| anyhow!(elapsed))
+        }
+    }
+}
+
+fn parse_linux_snapshot(
+    host: &HostRecord,
+    out: &str,
+    timed_out: bool,
+    host_states: &Arc<Mutex<HashMap<String, PerHostState>>>,
+) -> Result<HostSnapshot> {
+    // Never parse a row or a JSON document cut in half by the local deadline.
+    let (out, interrupted) = if timed_out {
+        out.rsplit_once("\n===").unwrap_or(("", ""))
+    } else {
+        (out, "")
+    };
+    let sections = split_sections(out);
+    // A banner, a shell error or a truncated core sample must never turn into
+    // a valid-looking 0% CPU / 0-byte memory point.
+    for key in ["CPU_START", "CPU_END"] {
+        let valid = sections
+            .get(key)
+            .and_then(|s| s.lines().next())
+            .is_some_and(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some("cpu")
+                    && fields.take(4).filter_map(|v| v.parse::<u64>().ok()).count() == 4
+            });
+        anyhow::ensure!(valid, "Missing or invalid {key}");
+    }
+
+    let mut collection_issues = Vec::new();
+    let interrupted_tag = interrupted.split("===").next().unwrap_or_default();
+    if timed_out && !matches!(interrupted_tag, "END" | "GPU_NVML") {
+        // Subsequent stages have no readings either.
+        collection_issues.push(CollectionIssue::Timeout(CollectionSource::Partial));
+    }
+    for (marker, source) in [
+        ("ISSUE_TEMP", CollectionSource::Temperature),
+        ("ISSUE_PROCS", CollectionSource::Processes),
+        ("ISSUE_DF", CollectionSource::Mounts),
+        ("ISSUE_LSBLK", CollectionSource::Disks),
+        ("ISSUE_DISKSTATS", CollectionSource::DiskIo),
+        ("ISSUE_NET", CollectionSource::Network),
+        ("ISSUE_PORTS", CollectionSource::Ports),
+        ("ISSUE_DOCKER", CollectionSource::Docker),
+        ("ISSUE_GPU_NVML", CollectionSource::Gpu),
+    ] {
+        if marker.strip_prefix("ISSUE_") == Some(interrupted_tag) {
+            collection_issues.push(CollectionIssue::Timeout(source));
+        } else if let Some(reason) = sections.get(marker) {
+            collection_issues.push(if reason == "timeout" {
+                CollectionIssue::Timeout(source)
+            } else {
+                CollectionIssue::Failed(source)
+            });
+        }
+    }
 
     let meta: Vec<&str> = sections
         .get("META")
@@ -1012,7 +1242,11 @@ async fn poll_linux(
         .filter(|s| !s.is_empty())
         .unwrap_or(&host.name)
         .to_string();
-    let arch = meta.get(1).map(|s| s.trim()).unwrap_or("x86_64").to_string();
+    let arch = meta
+        .get(1)
+        .map(|s| s.trim())
+        .unwrap_or("x86_64")
+        .to_string();
     let kernel = meta
         .get(2)
         .map(|s| s.trim())
@@ -1042,7 +1276,10 @@ async fn poll_linux(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("To be filled by O.E.M."))
         .map(String::from);
-    let freq_mhz = meta.get(10).and_then(|s| s.trim().parse::<u32>().ok()).filter(|&v| v > 0);
+    let freq_mhz = meta
+        .get(10)
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0);
     let physical_cores = meta
         .get(11)
         .and_then(|s| s.trim().parse::<u32>().ok())
@@ -1077,13 +1314,18 @@ async fn poll_linux(
         }
     }
     let total_bytes = mem_kb.get("MemTotal").copied().unwrap_or(0) * 1024;
+    anyhow::ensure!(total_bytes > 0, "Missing or invalid MemTotal");
     let buffers_bytes = mem_kb.get("Buffers").copied().unwrap_or(0) * 1024;
     let cached_bytes = (mem_kb.get("Cached").copied().unwrap_or(0)
         + mem_kb.get("SReclaimable").copied().unwrap_or(0))
         * 1024;
-    let available_bytes = mem_kb.get("MemAvailable").copied().map(|v| v * 1024).unwrap_or_else(|| {
-        mem_kb.get("MemFree").copied().unwrap_or(0) * 1024 + buffers_bytes + cached_bytes
-    });
+    let available_bytes = mem_kb
+        .get("MemAvailable")
+        .copied()
+        .map(|v| v * 1024)
+        .unwrap_or_else(|| {
+            mem_kb.get("MemFree").copied().unwrap_or(0) * 1024 + buffers_bytes + cached_bytes
+        });
     let used_bytes = total_bytes.saturating_sub(available_bytes);
     let used_pct = if total_bytes > 0 {
         (((used_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0) as f32
@@ -1094,7 +1336,16 @@ async fn poll_linux(
     let swap_free_bytes = mem_kb.get("SwapFree").copied().unwrap_or(0) * 1024;
 
     // htop processes
-    let processes = parse_ps_lines(sections.get("PROCS").map(|s| s.as_str()).unwrap_or(""), cores);
+    let processes = parse_ps_lines(
+        sections.get("PROCS").map(|s| s.as_str()).unwrap_or(""),
+        cores,
+    );
+    if processes.is_empty()
+        && sections.contains_key("PROCS")
+        && !sections.contains_key("ISSUE_PROCS")
+    {
+        collection_issues.push(CollectionIssue::Failed(CollectionSource::Processes));
+    }
 
     // Mounts + lsblk physical disk grouping
     let mut disks = parse_df_ptk_lines(sections.get("DF").map(|s| s.as_str()).unwrap_or(""));
@@ -1125,10 +1376,15 @@ async fn poll_linux(
         .iter()
         .map(|c| (c.short_id.clone(), c.name.clone()))
         .collect();
-    let mut gpus: Vec<GpuDevice> = sections
-        .get("GPU_NVML")
-        .and_then(|s| serde_json::from_str::<Vec<GpuDevice>>(s.trim()).ok())
-        .unwrap_or_default();
+    let mut gpus: Vec<GpuDevice> = match sections.get("GPU_NVML").filter(|s| !s.is_empty()) {
+        Some(json) => serde_json::from_str(json).unwrap_or_else(|_| {
+            if !sections.contains_key("ISSUE_GPU_NVML") {
+                collection_issues.push(CollectionIssue::Failed(CollectionSource::Gpu));
+            }
+            vec![]
+        }),
+        None => vec![],
+    };
     for g in &mut gpus {
         for p in &mut g.processes {
             if let Some(cid) = &p.container {
@@ -1144,6 +1400,13 @@ async fn poll_linux(
         hostname,
         os_name,
         os_family,
+        collection_issues,
+        boot_id: sections.get("BOOT_ID").cloned(),
+        root_read_only: match sections.get("ROOT_MODE").map(String::as_str) {
+            Some("ro") => Some(true),
+            Some("rw") => Some(false),
+            _ => None,
+        },
         arch,
         kernel,
         machine_model,
@@ -1268,18 +1531,31 @@ fn parse_ps_lines(text: &str, cores: u32) -> Vec<ProcessItem> {
         }
         let mut iter = trimmed.split_whitespace().peekable();
         let Some(pid_s) = iter.next() else { continue };
-        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else {
+            continue;
+        };
         let Some(user) = iter.next() else { continue };
-        let Ok(pcpu) = iter.next().unwrap_or("0").parse::<f32>() else { continue };
-        let Ok(pmem) = iter.next().unwrap_or("0").parse::<f32>() else { continue };
-        let Ok(rss_kb) = iter.next().unwrap_or("0").parse::<u64>() else { continue };
+        let Ok(pcpu) = iter.next().unwrap_or("0").parse::<f32>() else {
+            continue;
+        };
+        let Ok(pmem) = iter.next().unwrap_or("0").parse::<f32>() else {
+            continue;
+        };
+        let Ok(rss_kb) = iter.next().unwrap_or("0").parse::<u64>() else {
+            continue;
+        };
         let state = iter.next().unwrap_or("").to_string();
         let elapsed_s = iter.peek().and_then(|s| s.parse::<u64>().ok());
         if elapsed_s.is_some() {
             iter.next();
         }
         let name = iter.next().unwrap_or("").to_string();
-        let cmd: String = iter.collect::<Vec<_>>().join(" ").chars().take(160).collect();
+        let cmd: String = iter
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(160)
+            .collect();
 
         by_pid.entry(pid).or_insert(ProcessItem {
             pid,
@@ -1315,8 +1591,12 @@ fn parse_df_ptk_lines(text: &str) -> Vec<MountUsage> {
         }
         let device = p[0];
         let fs_type = p[1];
-        let Ok(tot_kb) = p[2].parse::<u64>() else { continue };
-        let Ok(used_kb) = p[3].parse::<u64>() else { continue };
+        let Ok(tot_kb) = p[2].parse::<u64>() else {
+            continue;
+        };
+        let Ok(used_kb) = p[3].parse::<u64>() else {
+            continue;
+        };
         let mount = p[6];
         if tot_kb == 0 || !seen.insert(mount.to_string()) {
             continue;
@@ -1336,7 +1616,11 @@ fn parse_df_ptk_lines(text: &str) -> Vec<MountUsage> {
             parent_disk: None,
         });
     }
-    out.sort_by(|a, b| a.is_virtual.cmp(&b.is_virtual).then_with(|| a.mount.cmp(&b.mount)));
+    out.sort_by(|a, b| {
+        a.is_virtual
+            .cmp(&b.is_virtual)
+            .then_with(|| a.mount.cmp(&b.mount))
+    });
     out
 }
 
@@ -1347,7 +1631,9 @@ fn parse_lsblk_and_attach_mounts(text: &str, mounts: &mut [MountUsage]) -> Vec<P
 
     for line in text.lines() {
         let kv = parse_lsblk_pairs(line);
-        let Some(name) = kv.get("NAME").cloned() else { continue };
+        let Some(name) = kv.get("NAME").cloned() else {
+            continue;
+        };
         let typ = kv.get("TYPE").map(|s| s.as_str()).unwrap_or("");
         let pkname = kv.get("PKNAME").cloned().unwrap_or_default();
         let mp = kv.get("MOUNTPOINT").cloned().unwrap_or_default();
@@ -1437,7 +1723,12 @@ fn parse_lsblk_and_attach_mounts(text: &str, mounts: &mut [MountUsage]) -> Vec<P
         .into_values()
         .filter(|d| !d.mounts.is_empty() || d.size_bytes > 0)
         .collect();
-    out.sort_by(|a, b| b.mounts.len().cmp(&a.mounts.len()).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|a, b| {
+        b.mounts
+            .len()
+            .cmp(&a.mounts.len())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     out
 }
 
@@ -1507,7 +1798,12 @@ fn parse_linux_network(
             if p.len() < 3 {
                 continue;
             }
-            let iface = p[1].trim_end_matches(':').split('@').next().unwrap_or("").to_string();
+            let iface = p[1]
+                .trim_end_matches(':')
+                .split('@')
+                .next()
+                .unwrap_or("")
+                .to_string();
             for win in p.windows(2) {
                 match win[0] {
                     "mtu" => {
@@ -1557,18 +1853,28 @@ fn parse_linux_network(
 
     let dns: Vec<String> = sections
         .get("NET_DNS")
-        .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .map(|s| {
+            s.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
 
     let mut raw_counters = Vec::new();
     if let Some(net_txt) = sections.get("NET") {
         for line in net_txt.lines() {
-            let Some((iface, rest)) = line.split_once(':') else { continue };
+            let Some((iface, rest)) = line.split_once(':') else {
+                continue;
+            };
             let name = iface.trim();
             if name == "lo" {
                 continue;
             }
-            let nums: Vec<u64> = rest.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+            let nums: Vec<u64> = rest
+                .split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect();
             if nums.len() >= 9 {
                 raw_counters.push((name.to_string(), nums[0], nums[8]));
             }
@@ -1601,14 +1907,19 @@ fn parse_linux_network(
         };
 
         let lower = name.to_ascii_lowercase();
-        let is_virt = lower.starts_with("veth") || lower.starts_with("docker") || lower.starts_with("br-");
+        let is_virt =
+            lower.starts_with("veth") || lower.starts_with("docker") || lower.starts_with("br-");
         if !is_virt {
             rx_total += rx_rate;
             tx_total += tx_rate;
         }
         let kind = if lower.starts_with("wl") || lower.contains("wlan") {
             "wifi"
-        } else if lower.contains("tailscale") || lower.contains("easytier") || lower.starts_with("wg") || lower.starts_with("tun") {
+        } else if lower.contains("tailscale")
+            || lower.contains("easytier")
+            || lower.starts_with("wg")
+            || lower.starts_with("tun")
+        {
             "vpn"
         } else if is_virt {
             "virtual"
@@ -1642,7 +1953,11 @@ fn parse_linux_network(
         b_pri
             .cmp(&a_pri)
             .then_with(|| b_up.cmp(&a_up))
-            .then_with(|| (b.rx_mb_s + b.tx_mb_s).partial_cmp(&(a.rx_mb_s + a.tx_mb_s)).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| {
+                (b.rx_mb_s + b.tx_mb_s)
+                    .partial_cmp(&(a.rx_mb_s + a.tx_mb_s))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
 
     let primary_iface = default_iface.or_else(|| ifaces.first().map(|i| i.name.clone()));
@@ -1677,8 +1992,12 @@ fn parse_ss_ports(text: &str) -> Vec<ListeningPort> {
         }
         let proto = p[0].to_ascii_lowercase();
         let local = p[4];
-        let Some((addr, port_s)) = local.rsplit_once(':') else { continue };
-        let Ok(port) = port_s.parse::<u16>() else { continue };
+        let Some((addr, port_s)) = local.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = port_s.parse::<u16>() else {
+            continue;
+        };
         if !seen.insert((proto.clone(), addr.to_string(), port)) {
             continue;
         }
@@ -1725,7 +2044,10 @@ fn parse_openwrt_network(
     if let Ok(v) = serde_json::from_str::<Value>(ifaces_json) {
         if let Some(list) = v["interface"].as_array() {
             for iface in list {
-                let Some(dev) = iface["l3_device"].as_str().or_else(|| iface["device"].as_str()) else {
+                let Some(dev) = iface["l3_device"]
+                    .as_str()
+                    .or_else(|| iface["device"].as_str())
+                else {
                     continue;
                 };
                 if !iface["up"].as_bool().unwrap_or(false) {
@@ -1734,15 +2056,24 @@ fn parse_openwrt_network(
                 if let Some(arr) = iface["ipv4-address"].as_array() {
                     for a in arr {
                         if let Some(ip) = a["address"].as_str() {
-                            let m = a["mask"].as_u64().map(|x| format!("/{x}")).unwrap_or_default();
-                            ipv4_map.entry(dev.to_string()).or_default().push(format!("{ip}{m}"));
+                            let m = a["mask"]
+                                .as_u64()
+                                .map(|x| format!("/{x}"))
+                                .unwrap_or_default();
+                            ipv4_map
+                                .entry(dev.to_string())
+                                .or_default()
+                                .push(format!("{ip}{m}"));
                         }
                     }
                 }
                 if let Some(arr) = iface["ipv6-address"].as_array() {
                     for a in arr {
                         if let Some(ip) = a["address"].as_str() {
-                            ipv6_map.entry(dev.to_string()).or_default().push(ip.to_string());
+                            ipv6_map
+                                .entry(dev.to_string())
+                                .or_default()
+                                .push(ip.to_string());
                         }
                     }
                 }
@@ -1755,7 +2086,8 @@ fn parse_openwrt_network(
                 }
                 if let Some(routes) = iface["route"].as_array() {
                     for r in routes {
-                        if r["target"].as_str() == Some("0.0.0.0") && r["mask"].as_u64() == Some(0) {
+                        if r["target"].as_str() == Some("0.0.0.0") && r["mask"].as_u64() == Some(0)
+                        {
                             primary_iface = Some(dev.to_string());
                             gateway = r["nexthop"].as_str().map(String::from);
                         }
@@ -1803,9 +2135,16 @@ fn parse_openwrt_network(
                 }
                 let speed_mbps = val["speed"]
                     .as_str()
-                    .and_then(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok())
+                    .and_then(|s| {
+                        s.chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect::<String>()
+                            .parse::<u32>()
+                            .ok()
+                    })
                     .filter(|&v| v > 0);
-                let up = val["up"].as_bool().unwrap_or(false) && val["carrier"].as_bool() != Some(false);
+                let up =
+                    val["up"].as_bool().unwrap_or(false) && val["carrier"].as_bool() != Some(false);
                 ifaces.push(NetIface {
                     ipv4: ipv4_map.remove(name).unwrap_or_default(),
                     ipv6: ipv6_map.remove(name).unwrap_or_default(),
@@ -1857,9 +2196,18 @@ fn parse_docker_section(text: &str) -> DockerSnapshot {
     let mut ps_rows: Vec<&str> = Vec::new();
     let mut inspect_by_id: HashMap<
         String,
-        (i64, Option<String>, Option<String>, Option<i64>, Option<u32>, Option<String>, Option<String>),
+        (
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<u32>,
+            Option<String>,
+            Option<String>,
+        ),
     > = HashMap::new();
-    let mut metrics_by_id: HashMap<String, (Option<f32>, Option<u64>, Option<u64>)> = HashMap::new();
+    let mut metrics_by_id: HashMap<String, (Option<f32>, Option<u64>, Option<u64>)> =
+        HashMap::new();
 
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("VER:") {
@@ -1880,10 +2228,21 @@ fn parse_docker_section(text: &str) -> DockerSnapshot {
                 let exit_code = p[4].trim().parse::<i64>().ok();
                 let restart_count = p[5].trim().parse::<u32>().ok();
                 let restart_policy = (!p[6].trim().is_empty()).then(|| p[6].trim().to_string());
-                let ip_address = p.get(7).and_then(|s| s.split_whitespace().next()).map(String::from);
+                let ip_address = p
+                    .get(7)
+                    .and_then(|s| s.split_whitespace().next())
+                    .map(String::from);
                 inspect_by_id.insert(
                     id,
-                    (created, started_at, finished_at, exit_code, restart_count, restart_policy, ip_address),
+                    (
+                        created,
+                        started_at,
+                        finished_at,
+                        exit_code,
+                        restart_count,
+                        restart_policy,
+                        ip_address,
+                    ),
                 );
             }
         } else if let Some(rest) = line.strip_prefix("MET:") {
@@ -1933,12 +2292,21 @@ fn parse_docker_section(text: &str) -> DockerSnapshot {
             })
             .unwrap_or_default();
 
-        let (created, started_at, finished_at, exit_code, restart_count, restart_policy, ip_address) =
-            inspect_by_id
-                .remove(&id)
-                .unwrap_or((0, None, None, None, None, None, None));
-        let (cpu_pct, mem_used_bytes, mem_limit_bytes) =
-            metrics_by_id.get(&id).copied().unwrap_or((None, None, None));
+        let (
+            created,
+            started_at,
+            finished_at,
+            exit_code,
+            restart_count,
+            restart_policy,
+            ip_address,
+        ) = inspect_by_id
+            .remove(&id)
+            .unwrap_or((0, None, None, None, None, None, None));
+        let (cpu_pct, mem_used_bytes, mem_limit_bytes) = metrics_by_id
+            .get(&id)
+            .copied()
+            .unwrap_or((None, None, None));
 
         if state.eq_ignore_ascii_case("running") {
             running += 1;
@@ -2023,6 +2391,230 @@ fn parse_human_bytes(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CORE_SAMPLE: &str = "===META===\nnode\nx86_64\n6.8\nLinux\nlinux\n123\n2\n\
+        ===CPU_START===\ncpu 10 0 0 10\n===CPU_END===\ncpu 11 0 0 13\n\
+        ===MEM===\nMemTotal: 1024 kB\nMemAvailable: 256 kB\n";
+
+    fn ssh_host() -> HostRecord {
+        HostRecord {
+            id: "node".into(),
+            name: "Node".into(),
+            mode: HostMode::Ssh,
+            address: Some("node".into()),
+            ssh_key_path: None,
+            os_family: None,
+            tags: vec![],
+            created_at: 0,
+        }
+    }
+
+    fn parse_sample(text: &str, timed_out: bool) -> Result<HostSnapshot> {
+        parse_linux_snapshot(&ssh_host(), text, timed_out, &Default::default())
+    }
+
+    #[test]
+    fn hardware_and_workload_transitions_survive_restart() -> Result<()> {
+        use crate::{alerts::AlertEngine, storage::Storage};
+        use serde_json::json;
+        let path = std::env::temp_dir().join(format!("lumen-obs-{}", uuid::Uuid::new_v4()));
+        let db = Arc::new(Storage::open(&path)?);
+        let engine = AlertEngine::new(db.clone())?;
+        let mut rules = db.list_alert_rules()?;
+        rules.retain(|r| {
+            matches!(
+                r.metric.as_str(),
+                "first_online" | "reboot" | "gpu_missing" | "root_readonly" | "docker_exit"
+            )
+        });
+        for rule in &mut rules {
+            rule.enabled = true;
+            rule.duration_s = 0;
+        }
+        let mut s = parse_sample(CORE_SAMPLE, false)?;
+        s.collection_issues.clear();
+        s.boot_id = Some(uuid::Uuid::new_v4().to_string());
+        s.root_read_only = Some(false);
+        s.gpus.push(serde_json::from_value(json!({
+            "index":0,"name":"Test","uuid":"GPU-A","vram_used_mb":0.0,
+            "vram_total_mb":8192.0,"throttle_reasons":[],"processes":[]
+        }))?);
+        s.docker.available = true;
+        s.docker.items.push(serde_json::from_value(json!({
+            "id":"abc","short_id":"abc","name":"trainer","image":"python",
+            "state":"running","status":"Up","created":0,"ports":[]
+        }))?);
+        let initial = engine.evaluate(&s, &rules);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].rule_id, "builtin-first_online");
+        assert!(initial[0].one_shot);
+        drop(engine);
+        let engine = AlertEngine::new(db.clone())?;
+        s.at_ms += 1;
+        assert!(engine.evaluate(&s, &rules).is_empty());
+        s.at_ms += 1;
+        s.boot_id = Some(uuid::Uuid::new_v4().to_string());
+        s.root_read_only = Some(true);
+        s.gpus.clear();
+        s.collection_issues
+            .push(CollectionIssue::Failed(CollectionSource::Gpu));
+        s.docker.items[0].state = "exited".into();
+        s.docker.items[0].exit_code = Some(137);
+        let changes = engine.evaluate(&s, &rules);
+        assert_eq!(changes.len(), 3);
+        assert!(
+            changes
+                .iter()
+                .any(|e| e.one_shot && e.rule_id == "builtin-reboot")
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|e| e.one_shot && e.message.contains("137"))
+        );
+        assert_eq!(
+            db.list_alert_events(true)?[0].rule_id,
+            "builtin-root_readonly"
+        );
+        s.at_ms += 1;
+        s.collection_issues.clear();
+        s.root_read_only = None;
+        let missing = engine.evaluate(&s, &rules);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].subject, "GPU-A");
+        engine.retire_missing_gpu(missing[0].id)?;
+        assert_eq!(db.list_alert_events(true)?.len(), 1);
+        s.root_read_only = Some(false);
+        s.at_ms += 1;
+        assert!(engine.evaluate(&s, &rules).is_empty());
+        assert!(engine.evaluate(&s, &rules).is_empty());
+        s.at_ms += 1;
+        let resolved = engine.evaluate(&s, &rules);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].severity, "resolved");
+        assert!(db.list_alert_events(true)?.is_empty());
+        drop(engine);
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn boot_and_root_mode_are_optional_and_separate() {
+        let snap = parse_sample(CORE_SAMPLE, false).unwrap();
+        assert!(snap.root_read_only.is_none() && snap.boot_id.is_none());
+        let sample = format!(
+            "{CORE_SAMPLE}===BOOT_ID===\na34b1486-b843-4ae6-8b24-4c84fb44fc41\n===ROOT_MODE===\nro\n===END===\n"
+        );
+        let snap = parse_sample(&sample, false).unwrap();
+        assert_eq!(snap.root_read_only, Some(true));
+        assert_eq!(
+            snap.boot_id.unwrap(),
+            "a34b1486-b843-4ae6-8b24-4c84fb44fc41"
+        );
+    }
+
+    #[test]
+    fn optional_failures_preserve_live_metrics_and_identify_each_source() {
+        let out = format!(
+            "{CORE_SAMPLE}===DF===\n===ISSUE_DF===\ntimeout\n\
+            ===PORTS===\ntcp LISTEN 0 128 127.0.0.1:80 *:*\n\
+            ===DOCKER===\n===ISSUE_DOCKER===\nfailed\n\
+            ===GPU_NVML===\n===ISSUE_GPU_NVML===\ntimeout\n===END===\n"
+        );
+        let snap = parse_sample(&out, false).unwrap();
+        assert_eq!(snap.cpu.usage_pct, 25.0);
+        assert_eq!(snap.memory.used_pct, 75.0);
+        assert_eq!(snap.network.listening_ports[0].port, 80);
+        assert_eq!(snap.to_metric_point().gpu_util_max, None);
+        let ring = crate::ring::RingStore::new();
+        let now = snap.at_ms;
+        ring.push_snapshot(snap, HostMode::Ssh);
+        let fleet = ring.fleet_summaries(now);
+        let node = fleet.iter().find(|h| h.id == "node").unwrap();
+        assert!(node.online);
+        assert_eq!(node.cpu_pct, Some(25.0));
+        assert_eq!(
+            serde_json::to_value(&node.collection_issues).unwrap(),
+            serde_json::json!([
+                {"source": "mounts", "kind": "timeout"},
+                {"source": "docker", "kind": "failed"},
+                {"source": "gpu", "kind": "timeout"}
+            ])
+        );
+    }
+
+    #[test]
+    fn deadline_keeps_only_complete_sections_and_rejects_broken_core() {
+        let out = format!(
+            "{CORE_SAMPLE}===DF===\n/dev/root ext4 1024 512 512 50% /\n\
+            ===GPU_NVML===\n[{{\"index\":"
+        );
+        let snap = parse_sample(&out, true).unwrap();
+        assert_eq!(snap.disks.len(), 1);
+        assert_eq!(
+            snap.collection_issues,
+            [CollectionIssue::Timeout(CollectionSource::Gpu)]
+        );
+        let snap = parse_sample(&out, false).unwrap();
+        assert_eq!(
+            snap.collection_issues,
+            [CollectionIssue::Failed(CollectionSource::Gpu)]
+        );
+        let cut = format!("{CORE_SAMPLE}===DF===\n/dev/root ext4 1024 512 512 50% /par");
+        let snap = parse_sample(&cut, true).unwrap();
+        assert!(snap.disks.is_empty());
+        assert_eq!(
+            snap.collection_issues,
+            [
+                CollectionIssue::Timeout(CollectionSource::Partial),
+                CollectionIssue::Timeout(CollectionSource::Mounts),
+            ]
+        );
+        assert!(parse_sample("login banner", false).is_err());
+        assert!(parse_sample(CORE_SAMPLE, true).is_err());
+        assert!(parse_sample(&CORE_SAMPLE.replace("MemTotal", "invalid"), false).is_err());
+        assert!(
+            parse_sample(&format!("{CORE_SAMPLE}===GPU_NVML===\n===END==="), false)
+                .unwrap()
+                .collection_issues
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ssh_heartbeat_expires_without_creating_fake_history_and_recovers() {
+        let ring = crate::ring::RingStore::new();
+        ring.ensure_host(&ssh_host());
+        let status = |now| {
+            ring.fleet_summaries(now)
+                .into_iter()
+                .find(|h| h.id == "node")
+                .unwrap()
+        };
+        let issue = CollectionIssue::Failed(CollectionSource::System);
+        assert!(!status(1_000).online);
+        ring.record_ssh_contact("node", 1_000, issue);
+        assert!(status(1_000).online);
+        assert!(ring.latest("node").is_none());
+        let mut snap = parse_sample(CORE_SAMPLE, false).unwrap();
+        snap.at_ms = 2_000;
+        ring.push_snapshot(snap.clone(), HostMode::Ssh);
+        assert!(status(2_000).collection_issues.is_empty());
+        ring.record_ssh_contact("node", 20_000, issue);
+        let current = status(40_000);
+        assert!(current.online);
+        assert_eq!(current.last_seen_ms, 20_000);
+        assert_eq!(current.collection_issues, [issue]);
+        assert_eq!(current.cpu_pct, None);
+        assert_eq!(ring.latest("node").unwrap().at_ms, 2_000);
+        assert_eq!(ring.hot_points_since("node", 0).0.len(), 1);
+        assert!(!status(50_001).online);
+        snap.at_ms = 51_000;
+        ring.push_snapshot(snap, HostMode::Ssh);
+        assert!(status(51_000).collection_issues.is_empty());
+        assert_eq!(status(51_000).cpu_pct, Some(25.0));
+    }
 
     #[test]
     fn ps_elapsed_preserves_commands_and_handles_older_ps() {

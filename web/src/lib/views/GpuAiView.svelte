@@ -307,7 +307,7 @@
   {#if !snap || !overview}
     <div class="card flex min-h-56 flex-col items-center justify-center gap-3 p-6 text-center text-[var(--ink-muted)]">
       <Cpu size={32} strokeWidth={1.4} />
-      {i18n.t(snap ? 'overview.no_gpu' : 'common.collecting')}
+      {i18n.t(!snap ? 'common.collecting' : snap.collection_issues?.some(i => i.source === 'gpu' || i.source === 'partial') ? 'probe.empty' : 'overview.no_gpu')}
     </div>
   {:else}
     <section class="card overflow-hidden">
@@ -420,7 +420,7 @@
                       stroke={sparkColor('util', g.util_pct)}
                       height={21}
                     />
-                    <span class="num mono text-right font-medium text-[var(--ink)]">
+                    <span class="num text-[var(--ink)]">
                       {g.util_pct != null ? `${g.util_pct.toFixed(0)}%` : '—'}
                     </span>
                   </div>
@@ -438,7 +438,7 @@
                       stroke={sparkColor('vram', vramPct)}
                       height={21}
                     />
-                    <span class="num mono text-right font-medium text-[var(--ink)]">
+                    <span class="num text-[var(--ink)]">
                       {vramPct.toFixed(0)}%
                     </span>
                   </div>
@@ -454,7 +454,7 @@
                       stroke={sparkColor('temp', g.temp_c)}
                       height={21}
                     />
-                    <span class="num mono text-right font-medium text-[var(--ink)]">
+                    <span class="num text-[var(--ink)]">
                       {g.temp_c != null ? `${g.temp_c.toFixed(0)}°` : '—'}
                     </span>
                   </div>
@@ -471,7 +471,7 @@
                       reported={hasFan}
                       unreportedLabel={i18n.lang === 'zh' ? '未报告' : 'n/a'}
                     />
-                    <span class="num mono text-right font-medium text-[var(--ink)]">
+                    <span class="num text-[var(--ink)]">
                       {g.fan_pct != null ? `${g.fan_pct}%` : '—'}
                     </span>
                   </div>
@@ -486,7 +486,7 @@
                       stroke={sparkColor('power', g.power_w, g.power_limit_w)}
                       height={21}
                     />
-                    <span class="num mono text-right font-medium text-[var(--ink)]">
+                    <span class="num text-[var(--ink)]">
                       {g.power_w != null ? `${g.power_w.toFixed(0)}W` : '—'}
                     </span>
                   </div>
@@ -501,8 +501,11 @@
                       stroke="var(--chart-5)"
                       height={21}
                     />
-                    <span class="num mono text-right font-medium text-[var(--ink)]">
-                      {g.clock_mhz != null ? `${g.clock_mhz} MHz` : '—'}
+                    <span class="num grid min-h-[25px] content-center leading-[14px] text-[var(--ink)]">
+                      {#if g.clock_mhz != null}
+                        {g.clock_mhz}
+                        <small class="text-[10.5px] font-normal leading-[11px] text-[var(--ink-muted)]">MHz</small>
+                      {:else}—{/if}
                     </span>
                   </div>
                 </div>
@@ -807,12 +810,17 @@
   }
   .sensor {
     display: grid;
-    grid-template-columns: 50px 1fr 76px;
-    gap: 10px;
+    grid-template-columns: minmax(3em, max-content) minmax(0, 1fr) max-content;
+    column-gap: 8px;
     align-items: center;
     font-size: 12px;
   }
-  .sensor span:last-child { font-weight: 550; font-family: inherit; font-size: 13px; }
+  .sensor > .num {
+    min-width: 5.75ch; /* Keep the plots aligned even at 1000W. */
+    white-space: nowrap;
+    font-weight: 550;
+    font-size: 13px;
+  }
   @container device (min-width: 42rem) {
     .sensor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }

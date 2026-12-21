@@ -26,7 +26,10 @@
   let sources = $derived.by(() => {
     const actions: Command[] = [
       { value: 'add-host', label: i18n.t('cmd.add_host'), run: () => store.openAddHost() },
-      { value: 'settings', label: i18n.t('settings.title'), keywords: ['Settings', 'Preferences'], run: () => (store.settingsOpen = true) },
+      { value: 'settings', label: i18n.t('nav.settings'), keywords: ['Settings', 'Preferences'], run: () => store.showSettings() },
+      { value: 'rules', label: i18n.t('alerts.rules'), keywords: ['Alerts', 'Rules'], run: () => store.showSettings('rules') },
+      { value: 'notifications', label: i18n.lang==='zh'?'通知':'Notifications', keywords: ['Notifications', '静音'], run: () => store.showSettings('notifications') },
+      { value: 'channels', label: i18n.lang==='zh'?'通知渠道':'Notification channels', keywords: ['飞书', 'Telegram', 'Webhook'], run: () => store.showSettings('channels') },
       { value: 'theme', label: i18n.t('cmd.toggle_theme'), run: () => store.toggleTheme() },
       { value: 'theme-system', label: i18n.lang === 'zh' ? '外观跟随系统' : 'Use System Appearance', run: () => store.setTheme('system') },
       { value: 'language', label: i18n.t('cmd.toggle_lang'), run: () => i18n.toggle() },
@@ -54,7 +57,10 @@
           label: host.id === 'local' ? i18n.t('common.local') : host.name,
           description: i18n.t(host.online ? 'status.online' : 'status.offline'),
           keywords: [host.name, host.id],
-          run: () => store.setHost(host.id),
+          run: () => {
+            store.setHost(host.id);
+            if (store.tab === 'settings') store.setTab('overview');
+          },
         })),
       },
       {

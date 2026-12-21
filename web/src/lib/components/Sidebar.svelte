@@ -1,21 +1,35 @@
 <script lang="ts">
   import {
     Activity,
+    ArrowLeft,
     Box,
     Cpu,
     Gauge,
     HardDrive,
     LayoutGrid,
+    Layers,
     Network,
     Plus,
     Server,
     Settings,
+    SlidersHorizontal,
+    TriangleAlert,
   } from 'lucide-svelte';
   import { i18n } from '../i18n.svelte';
   import { store } from '../store.svelte';
+  import NotificationIcon from './NotificationIcon.svelte';
+  import { tr } from '../monitor/common';
   import type { TabId } from '../types';
 
   let { onNavigate }: { onNavigate?: () => void } = $props();
+  const settings=$derived(store.tab==='settings');
+  const section=$derived(store.settingsSection==='rules'||store.settingsSection==='general'?store.settingsSection:'notifications');
+  const configuring=$derived(settings && section!=='general');
+  const categories=$derived([
+    {id:'general',icon:Settings,label:i18n.t('settings.general')},
+    {id:'rules',icon:SlidersHorizontal,label:i18n.t('alerts.rules')},
+    {id:'notifications',icon:NotificationIcon,label:tr('通知','Notifications')}
+  ] as const);
 
   function navigate(tab: TabId) {
     store.setTab(tab);
@@ -57,6 +71,18 @@
 
   <!-- Navigation -->
   <div class="rail-body">
+    {#if settings}
+    <div class="rail-label">{i18n.t('nav.settings')}</div>
+    <nav class="space-y-0.5" aria-label={tr('设置分类','Settings categories')}>
+      {#each categories as item}
+        {@const Icon=item.icon}
+        <button class="sidebar-item" aria-current={section===item.id?'page':undefined}
+          onclick={()=>{store.showSettings(item.id);onNavigate?.()}}>
+          <Icon size={17}/><span>{item.label}</span>
+        </button>
+      {/each}
+    </nav>
+    {:else}
     <div class="rail-label">
       {i18n.t('sidebar.views')}
     </div>
@@ -76,8 +102,17 @@
         </button>
       {/each}
     </nav>
+    {/if}
 
     <!-- Nodes section -->
+    {#if !settings || configuring}
+    {#if configuring}
+    <div class="rail-label node-heading">{tr('配置范围','Scope')}</div>
+    <button class="sidebar-item node-item" aria-pressed={store.monitorHost==='*'}
+      onclick={()=>{store.setMonitorHost('*');onNavigate?.()}}>
+      <span class="flex items-center"><Layers size={14}/>{tr('系统默认','System defaults')}</span>
+    </button>
+    {:else}
     <div class="rail-label node-heading">
       <span>
         {i18n.t('sidebar.nodes')}
@@ -91,18 +126,21 @@
         <Plus size={15} />
       </button>
     </div>
+    {/if}
 
     <div class="rail-nodes space-y-0.5 overflow-y-auto">
       {#each store.fleet as h (h.id)}
-        {@const active = store.hostId === h.id}
+        {@const active = (configuring?store.monitorHost:store.hostId) === h.id}
+        {@const warning = h.online && store.connected ? i18n.collectionIssues(h.collection_issues) : ''}
         <button
           type="button"
           onclick={() => {
-            store.setHost(h.id);
+            if(configuring) store.setMonitorHost(h.id);
+            else store.setHost(h.id);
             onNavigate?.();
           }}
           class="sidebar-item node-item"
-          title={`${h.name} · ${i18n.t(h.online ? 'status.online' : 'status.offline')}`}
+          title={[h.name, i18n.t(h.online ? 'status.online' : 'status.offline'), warning].filter(Boolean).join(' · ')}
           data-active={active}
           aria-pressed={active}
         >
@@ -113,29 +151,42 @@
               class:offline={!h.online}
             ></span>
             <span class="truncate">{h.id === 'local' ? i18n.t('common.local') : h.name}</span>
+            {#if warning}
+              <TriangleAlert size={13} class="shrink-0 text-[var(--warn)]" aria-label={warning} />
+            {/if}
           </span>
+          {#if configuring}
+            {#if store.monitorOwner(section==='rules'?'rules':'notifications',h.id)!=='*'}
+              <span class="text-[11px] text-[var(--ink-muted)] shrink-0">{tr('自定义','Custom')}</span>
+            {/if}
+          {:else}
           <span class="num text-[12px] text-[var(--ink-muted)]" title="CPU">
             {h.online && store.connected && h.cpu_pct != null ? `${h.cpu_pct.toFixed(0)}%` : '—'}
           </span>
+          {/if}
         </button>
       {/each}
 
     </div>
+    {/if}
   </div>
 
   <!-- Preferences -->
   <div class="rail-footer">
+    {#if settings}
+    <button class="sidebar-item" onclick={()=>{store.leaveSettings();onNavigate?.()}}>
+      <ArrowLeft size={17}/><span>{tr('返回监控','Back to monitoring')}</span>
+    </button>
+    {:else}
     <button
       type="button"
-      onclick={() => {
-        onNavigate?.();
-        store.settingsOpen = true;
-      }}
+      onclick={() => { store.showSettings(); onNavigate?.(); }}
       class="sidebar-item"
     >
       <Settings size={17} strokeWidth={1.75} />
-      <span>{i18n.t('settings.title')}</span>
+      <span>{i18n.t('nav.settings')}</span>
       <span class="ml-auto text-[11px] text-[var(--ink-muted)]" aria-hidden="true">v{store.version}</span>
     </button>
+    {/if}
   </div>
 </aside>

@@ -1,8 +1,8 @@
 //! Lock-friendly in-memory Ring Buffer for hot telemetry reads (zero disk I/O for live UI & SSE).
 
 use lumen_core::{
-    DiskIoPoint, GpuPoint, GpuProcPoint, HostMode, HostRecord, HostSnapshot, HostSummary,
-    MetricPoint,
+    CollectionIssue, DiskIoPoint, GpuPoint, GpuProcPoint, HostMode, HostRecord, HostSnapshot,
+    HostSummary, MetricPoint,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::RwLock;
@@ -15,6 +15,8 @@ struct HostRing {
     mode: HostMode,
     display_name: String,
     latest: Option<HostSnapshot>,
+    // A successful SSH check proves reachability, but isn't a new metric sample.
+    ssh_contact_only: Option<(i64, CollectionIssue)>,
     points: VecDeque<MetricPoint>,
     disk_points: VecDeque<DiskIoPoint>,
     gpu_points: VecDeque<GpuPoint>,
@@ -27,6 +29,7 @@ impl HostRing {
             mode,
             display_name: name,
             latest: None,
+            ssh_contact_only: None,
             points: VecDeque::with_capacity(MAX_RING_POINTS),
             disk_points: VecDeque::with_capacity(MAX_SUB_POINTS),
             gpu_points: VecDeque::with_capacity(MAX_SUB_POINTS),
@@ -104,7 +107,15 @@ impl RingStore {
             entry.gpu_proc_points.push_back(gpp);
         }
 
+        entry.ssh_contact_only = None;
         entry.latest = Some(snap);
+    }
+
+    pub fn record_ssh_contact(&self, host_id: &str, now_ms: i64, issue: CollectionIssue) {
+        let mut map = self.hosts.write().expect("ring write lock");
+        if let Some(ring) = map.get_mut(host_id).filter(|h| h.mode == HostMode::Ssh) {
+            ring.ssh_contact_only = Some((now_ms, issue));
+        }
     }
 
     pub fn latest(&self, host_id: &str) -> Option<HostSnapshot> {
@@ -116,19 +127,31 @@ impl RingStore {
         let map = self.hosts.read().expect("ring read lock");
         let mut out = Vec::with_capacity(map.len());
         for (id, ring) in map.iter() {
-            if let Some(snap) = &ring.latest {
-                let online = ring.mode == HostMode::Local
-                    || (now_ms - snap.at_ms) <= ONLINE_WINDOW_MS;
+            if let (Some(snap), None) = (&ring.latest, ring.ssh_contact_only) {
+                let online =
+                    ring.mode == HostMode::Local || (now_ms - snap.at_ms) <= ONLINE_WINDOW_MS;
                 out.push(snap.to_summary(&ring.display_name, ring.mode, online));
             } else {
+                let last_seen_ms = ring.ssh_contact_only.map_or(0, |(at, _)| at);
                 out.push(HostSummary {
                     id: id.clone(),
                     name: ring.display_name.clone(),
                     mode: ring.mode,
-                    online: false,
-                    os_family: "unknown".into(),
-                    os_name: "Waiting for first sample".into(),
-                    last_seen_ms: 0,
+                    online: last_seen_ms > 0 && now_ms - last_seen_ms <= ONLINE_WINDOW_MS,
+                    os_family: ring
+                        .latest
+                        .as_ref()
+                        .map_or_else(|| "unknown".into(), |s| s.os_family.clone()),
+                    os_name: ring
+                        .latest
+                        .as_ref()
+                        .map_or_else(|| "Waiting for first sample".into(), |s| s.os_name.clone()),
+                    last_seen_ms,
+                    collection_issues: ring
+                        .ssh_contact_only
+                        .map(|(_, issue)| issue)
+                        .into_iter()
+                        .collect(),
                     cpu_pct: None,
                     mem_pct: None,
                     gpu_count: 0,

@@ -163,6 +163,14 @@ html,
 
 .rail-hidden .desktop-rail { display: none; }
 
+.navigation-history { gap: 1px; }
+@container workspace (width < 32rem) {
+  .toolbar-settings { display:none; }
+  .navigation-history .icon-control:disabled { display: none; }
+  .toolbar-context:has(.navigation-history) .toolbar-title { flex: 1; }
+  .toolbar-context:has(.navigation-history) .toolbar-search { display: none; }
+}
+
 .desktop-rail {
   min-height: 0;
   position: relative;
@@ -252,6 +260,13 @@ html,
   opacity: 0.38;
 }
 
+.toolbar-alerts {
+  gap: 4px;
+  padding-inline: 5px;
+  font-size: 12px;
+  font-weight: 550;
+}
+
 .nav-toggle {
   margin-left: -6px;
   color: var(--ink-muted);
@@ -265,7 +280,6 @@ html,
   color: var(--ink-muted);
 }
 
-.toolbar-search-shortcut,
 .toolbar-os { display: none; }
 
 .toolbar-identity { gap: 16px; }
@@ -303,8 +317,6 @@ html,
 
 @container workspace (min-width: 62rem) {
   .toolbar-os { display: inline; }
-  .toolbar-search { padding-inline: 9px; background: var(--glass-track); }
-  .toolbar-search-shortcut { display: inline; font-family: inherit; font-size: 12px; }
 }
 
 @container workspace (max-width: 56rem) {
@@ -321,7 +333,7 @@ html,
   .toolbar-layout { flex-wrap: wrap; row-gap: 0; }
   .toolbar-context { min-height: 54px; }
   .toolbar-history { order: 1; flex: 0 0 100%; padding-bottom: 12px; }
-  .toolbar-history > div:first-child,
+  .toolbar-history > div:first-child { flex: 1; min-width: 0; }
   .dashboard-range { width: 100%; }
   .dashboard-range { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
@@ -477,65 +489,6 @@ html,
 @keyframes settings-appear {
   from { opacity: 0; transform: translateY(7px) scale(0.97); }
   to { opacity: 1; transform: none; }
-}
-
-.settings-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 16px 18px 18px;
-  border-radius: inherit;
-  overflow: clip;
-}
-
-.settings-heading,
-.settings-row,
-.settings-label {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.settings-heading,
-.settings-row {
-  justify-content: space-between;
-}
-
-.settings-heading {
-  flex-shrink: 0;
-  padding-inline: 4px;
-}
-
-.settings-heading h2 {
-  font-size: 19px;
-  font-weight: 650;
-  letter-spacing: -0.025em;
-}
-
-.settings-list {
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  background: var(--surface-muted);
-  min-height: 0;
-  overflow: clip;
-}
-
-.settings-row {
-  flex-wrap: wrap;
-  min-height: 57px;
-  padding: 9px 12px;
-}
-
-.settings-row + .settings-row {
-  border-top: 1px solid var(--border);
-}
-
-.settings-label {
-  font-weight: 550;
-}
-
-.settings-label svg {
-  color: var(--ink-muted);
 }
 
 .glass-select {

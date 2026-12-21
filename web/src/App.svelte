@@ -1,13 +1,16 @@
 <script lang="ts">
-  import { Menu, PanelLeft, Search } from 'lucide-svelte';
+  import { ChevronLeft, ChevronRight, Menu, PanelLeft, Search, TriangleAlert } from 'lucide-svelte';
   import { onMount, tick } from 'svelte';
   import AddHostModal from './lib/components/AddHostModal.svelte';
   import CommandPalette from './lib/components/CommandPalette.svelte';
   import GlassRange from './lib/components/GlassRange.svelte';
+  import NotificationIcon from './lib/components/NotificationIcon.svelte';
+  import MonitorSections from './lib/monitor/Sections.svelte';
   import GlassButton from './lib/liquid-glass/GlassButton.svelte';
   import LogDrawer from './lib/components/LogDrawer.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
-  import SettingsPanel from './lib/components/SettingsPanel.svelte';
+  import {tr} from './lib/monitor/common';
+  import SettingsView from './lib/views/SettingsView.svelte';
   import WindowControls from './lib/components/WindowControls.svelte';
   import { i18n, type I18nKey } from './lib/i18n.svelte';
   import { store } from './lib/store.svelte';
@@ -23,11 +26,17 @@
 
   const views = {
     overview: OverviewView, compute: ComputeView, storage: StorageView, diskio: DiskIoView,
-    network: NetworkView, gpu: GpuAiView, containers: ContainersView, hosts: HostsAlertsView,
+    network: NetworkView, gpu: GpuAiView, containers: ContainersView, hosts: HostsAlertsView, settings: SettingsView,
   };
   const historicalViews = new Set<TabId>(['overview', 'compute', 'diskio', 'network', 'gpu']);
   let View = $derived(views[store.tab]);
+  const settings = $derived(store.tab==='settings');
+  const settingsTitle = $derived({
+    general:i18n.t('nav.settings'),rules:i18n.t('alerts.rules'),notifications:tr('通知','Notifications'),
+    items:tr('通知项目','Event notifications'),channels:tr('通知渠道','Notification channels'),deliveries:tr('发送记录','Delivery history')
+  }[store.settingsSection]);
   let hasHistory = $derived(historicalViews.has(store.tab));
+  let hostScoped = $derived(store.tab !== 'hosts' && store.tab !== 'settings');
   let lastView: TabId | undefined;
 
   function showView(node: HTMLElement, tab: TabId) {
@@ -62,7 +71,9 @@
   let host = $derived(store.currentHostSummary);
   let hostStatus = $derived<I18nKey>(!store.connected ? 'status.reconnecting' :
     host && !host.online && host.last_seen_ms > 0 ? 'status.offline' :
-    !snap || !host?.online ? 'status.waiting' : 'status.online');
+    !host?.online ? 'status.waiting' : 'status.online');
+  let issues = $derived(hostStatus === 'status.online' ? host?.collection_issues : undefined);
+  let stale = $derived(issues?.some(issue => issue.source === 'system'));
   let activeHostLabel = $derived(
     store.hostId === 'local'
       ? (snap?.hostname ?? i18n.t('common.local'))
@@ -79,11 +90,18 @@
     wide.addEventListener('change', closeWideNav);
 
     const onKey = (e: KeyboardEvent) => {
+      if(e.altKey && !e.ctrlKey && !e.shiftKey && (e.key==='ArrowLeft'||e.key==='ArrowRight')
+          && !document.querySelector('dialog[open]') && !store.commandOpen) {
+        if(e.key==='ArrowLeft'?store.canBack:store.canForward){
+          e.preventDefault();
+          if(e.key==='ArrowLeft')store.back();else store.forward();
+        }
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (document.querySelector('.update-dialog[open]')) return;
+        if (document.querySelector('.monitor-dialog[open]')) return;
         if (mobileNav.open) mobileNav.close();
-        store.settingsOpen = false;
         store.commandOpen = !store.commandOpen;
         return;
       }
@@ -163,16 +181,28 @@
           onclick={() => (railHidden = !railHidden)}>
           <PanelLeft size={18} strokeWidth={1.7} aria-hidden="true" />
         </button>
+        {#if settings || store.canForward || store.fromSettings}
+          <div class="navigation-history flex shrink-0" data-tauri-drag-region="false">
+            <button class="icon-control" disabled={!store.canBack} aria-label={tr('返回','Back')} title={tr('返回','Back')+' (Alt + ←)'} onclick={()=>store.back()}>
+              <ChevronLeft size={19}/>
+            </button>
+            <button class="icon-control" disabled={!store.canForward} aria-label={tr('前进','Forward')} title={tr('前进','Forward')+' (Alt + →)'} onclick={()=>store.forward()}>
+              <ChevronRight size={19}/>
+            </button>
+          </div>
+        {/if}
         <div class="toolbar-identity">
           <h1 id="view-title" class="toolbar-title">
-            {i18n.t(`nav.${store.tab}`)}
+            {settings?settingsTitle:i18n.t(`nav.${store.tab}`)}
           </h1>
-          {#if store.tab !== 'hosts'}
+          {#if hostScoped}
             <div class="toolbar-host" title={`${activeHostLabel} · ${i18n.t(hostStatus)}`}>
               <span class="status-dot" class:connected={hostStatus === 'status.online'}></span>
               <span class="truncate">{activeHostLabel}</span>
               {#if hostStatus !== 'status.online'}
                 <span class="host-warning">{i18n.t(hostStatus)}</span>
+              {:else if issues?.length}
+                <span class="text-[var(--ok)]">{i18n.t('status.online')}</span>
               {:else if snap?.os_name && store.tab !== 'overview'}
                 <span class="toolbar-os truncate">· {snap.os_name}</span>
               {/if}
@@ -182,18 +212,27 @@
         <button type="button" class="icon-control toolbar-search"
           aria-label={i18n.t('sidebar.search')} title={`${i18n.t('sidebar.search')} (${commandShortcut})`}
           onclick={() => (store.commandOpen = true)}>
-          <Search class="h-4 w-4" aria-hidden="true" />
-          <kbd class="toolbar-search-shortcut">{commandShortcut}</kbd>
+          <Search size={18} strokeWidth={1.75} aria-hidden="true" />
         </button>
       </div>
 
-      <div class="toolbar-actions" class:toolbar-history={hasHistory} data-tauri-drag-region="false">
+      <div class="toolbar-actions" class:toolbar-settings={settings} class:toolbar-history={hasHistory || store.tab==='hosts'} data-tauri-drag-region="false">
         {#if hasHistory}
           <GlassRange />
+        {:else if store.tab==='hosts'}
+          <MonitorSections />
         {/if}
-        {#if store.tab === 'overview' || store.tab === 'hosts'}
-          <div class:overview-add={store.tab === 'overview'} class="shrink-0">
-            <GlassButton plus label={i18n.t('hosts.add_btn')} onclick={(button) => store.openAddHost(store.tab === 'hosts' ? 'ssh' : 'config', button)} />
+        {#if store.activeAlerts.length && store.tab !== 'hosts'}
+          {@const alertLabel = `${i18n.t('alerts.active')} ${store.activeAlerts.length} · ${i18n.t(store.hasCriticalAlerts ? 'alerts.critical' : 'alerts.warning')}`}
+          <button class="icon-control toolbar-alerts num" title={alertLabel} aria-label={alertLabel}
+            onclick={() => store.showAlerts('events')}>
+            <NotificationIcon size={19} severity={store.hasCriticalAlerts ? 'crit' : 'warn'} />
+            {store.activeAlerts.length}
+          </button>
+        {/if}
+        {#if store.tab === 'overview'}
+          <div class="overview-add shrink-0">
+            <GlassButton plus label={i18n.t('hosts.add_btn')} onclick={(button) => store.openAddHost('config', button)} />
           </div>
         {/if}
       </div>
@@ -204,9 +243,25 @@
 
     <!-- Content -->
     <main class="workspace-main" aria-labelledby="view-title">
+      {#if hostScoped && issues?.length}
+        <div role="status" class="mb-3 flex items-center gap-2 rounded-lg bg-[var(--warn-soft)] px-3 py-2 text-[13px] text-[var(--warn)]">
+          <TriangleAlert size={16} class="shrink-0" aria-hidden="true" />
+          <span>
+            {i18n.collectionIssues(issues)}
+            {#if stale && snap}
+              · {i18n.t('probe.last')} {new Date(snap.at_ms).toLocaleString()}
+            {/if}
+            · {i18n.t('probe.retry')}
+          </span>
+        </div>
+      {/if}
       {#key store.tab}
         <div use:showView={store.tab}>
-          <View />
+          {#if hostScoped && stale && !snap}
+            <div class="card empty">{i18n.t('probe.empty')}</div>
+          {:else}
+            <View />
+          {/if}
         </div>
       {/key}
     </main>
@@ -214,7 +269,6 @@
 
   <AddHostModal />
   <CommandPalette />
-  <SettingsPanel />
   <LogDrawer />
 
   {#if store.desktopZoomSupported && store.zoomToastVisible}

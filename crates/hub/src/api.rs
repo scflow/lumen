@@ -1,9 +1,9 @@
 //! Axum REST API, multiplexed SSE stream, container log streamer, and embedded Svelte SPA.
 
 use crate::storage::PendingSample;
-use crate::AppState;
+use crate::{AppState, notifications};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -11,8 +11,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::StreamExt;
 use lumen_core::{
-    AgentIngestPayload, AiServerConfig, AlertRule, DiskScanResult, FleetResponse, HostMode, HostRecord,
-    SshConfigImportResult, SshImportOutcome, StreamEvent,
+    AgentIngestPayload, AiServerConfig, AlertRule, DiskScanResult, FleetResponse, HostMode,
+    HostRecord, SshConfigImportResult, SshImportOutcome, StreamEvent,
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -60,9 +60,31 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/containers/{id}/logs/stream",
             get(container_logs_stream),
         )
-        .route("/api/v1/ai-servers", get(list_ai_servers).post(create_ai_server))
+        .route(
+            "/api/v1/ai-servers",
+            get(list_ai_servers).post(create_ai_server),
+        )
         .route("/api/v1/ai-servers/{id}", delete(delete_ai_server))
+        .route(
+            "/api/v1/notifications",
+            get(notifications::list).post(notifications::save),
+        )
+        .route(
+            "/api/v1/notifications/delivery",
+            post(notifications::set_delivery),
+        )
+        .route(
+            "/api/v1/notifications/telegram/chats",
+            post(notifications::chats),
+        )
+        .route("/api/v1/notifications/{id}", delete(notifications::remove))
+        .route("/api/v1/notifications/{id}/test", post(notifications::test))
         .route("/api/v1/alerts", get(get_alerts))
+        .route("/api/v1/alerts/profiles", post(set_monitor_profile))
+        .route(
+            "/api/v1/alerts/events/{id}/retire-gpu",
+            post(retire_missing_gpu),
+        )
         .route("/api/v1/alerts/rules", post(create_alert_rule))
         .route("/api/v1/alerts/rules/{id}", delete(delete_alert_rule))
         .route(
@@ -76,8 +98,34 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(api)
         .fallback(serve_spa)
+        .layer(axum::middleware::from_fn(guard_alert_settings))
         .layer(CorsLayer::permissive())
         .layer(CompressionLayer::new())
+}
+
+// Alert settings can cause outbound messages. Reject cross-site browser requests
+// even when the rest of the public telemetry API permits CORS.
+async fn guard_alert_settings(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/api/v1/notifications") || path.starts_with("/api/v1/alerts") {
+        let headers = req.headers();
+        if let Some(origin) = headers.get(header::ORIGIN) {
+            let authority = origin
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<Uri>().ok())
+                .and_then(|uri| uri.authority().map(|a| a.as_str().to_owned()));
+            if authority.is_none()
+                || authority.as_deref() != headers.get(header::HOST).and_then(|h| h.to_str().ok())
+            {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -95,7 +143,8 @@ struct ZoomReq {
 
 async fn get_desktop_zoom(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     if let Some(ctrl) = &state.desktop_window {
-        Json(json!({ "supported": true, "factor": ctrl.get_zoom(), "theme": ctrl.get_theme() })).into_response()
+        Json(json!({ "supported": true, "factor": ctrl.get_zoom(), "theme": ctrl.get_theme() }))
+            .into_response()
     } else {
         Json(json!({ "supported": false, "factor": 1.0 })).into_response()
     }
@@ -143,7 +192,11 @@ async fn set_desktop_theme(
     };
     match ctrl.set_theme(req.theme) {
         Ok(()) => Json(json!({ "theme": req.theme })).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
     }
 }
 
@@ -155,10 +208,7 @@ async fn get_fleet(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     })
 }
 
-async fn get_host_snapshot(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn get_host_snapshot(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     match state.ring.latest(&id) {
         Some(snap) => Json(snap).into_response(),
         None => (
@@ -285,7 +335,12 @@ async fn container_logs(
     Path(id): Path<String>,
     Query(q): Query<LogParams>,
 ) -> Response {
-    match state.collector.docker().tail_logs(&id, q.tail.min(2000)).await {
+    match state
+        .collector
+        .docker()
+        .tail_logs(&id, q.tail.min(2000))
+        .await
+    {
         Ok(lines) => Json(json!({ "id": id, "lines": lines })).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -562,7 +617,12 @@ async fn create_host(
     Json(req): Json<CreateHostReq>,
 ) -> Response {
     if req.mode == HostMode::Ssh {
-        let Some(addr) = req.address.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(addr) = req
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "SSH mode requires an address (e.g. root@192.168.1.1)" })),
@@ -593,7 +653,10 @@ async fn create_host(
         id,
         name: req.name.trim().to_string(),
         mode: req.mode,
-        address: req.address.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        address: req
+            .address
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         ssh_key_path: req
             .ssh_key_path
             .map(|s| s.trim().to_string())
@@ -789,10 +852,7 @@ async fn import_ssh_config(
     })
 }
 
-async fn delete_host(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     if id == "local" {
         return (
             StatusCode::BAD_REQUEST,
@@ -800,8 +860,11 @@ async fn delete_host(
         )
             .into_response();
     }
-    let _ = state.storage.delete_host(&id);
+    if state.storage.delete_host(&id).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     state.ring.remove_host(&id);
+    let _ = state.alerts.clear(None, Some(&id));
     let _ = state.events.send(StreamEvent::Fleet(
         state.ring.fleet_summaries(Utc::now().timestamp_millis()),
     ));
@@ -854,24 +917,82 @@ async fn create_ai_server(
     (StatusCode::CREATED, Json(cfg)).into_response()
 }
 
-async fn delete_ai_server(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn delete_ai_server(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let _ = state.storage.delete_ai_server(&id);
     Json(json!({ "ok": true })).into_response()
 }
 
 // ── Alerts ───────────────────────────────────────────────────────────────────
 
+async fn retire_missing_gpu(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
+    match state.alerts.retire_missing_gpu(id) {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(_) => (StatusCode::CONFLICT, Json(json!({"error":"missing"}))).into_response(),
+    }
+}
+
 async fn get_alerts(State(state): State<Arc<AppState>>) -> Response {
-    let rules = state.storage.list_alert_rules().unwrap_or_default();
-    let events = state.storage.list_alert_events(50).unwrap_or_default();
-    Json(json!({ "rules": rules, "events": events })).into_response()
+    let (Ok(rules), Ok(events), Ok(active), Ok(profiles)) = (
+        state.storage.list_alert_rules(),
+        state.storage.list_alert_events(false),
+        state.storage.list_alert_events(true),
+        crate::profiles::list(&state.storage),
+    ) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|rule| {
+            let mut value = json!(rule);
+            value["has_webhook"] = json!(rule.webhook_url.is_some());
+            value
+        })
+        .collect();
+    Json(
+        json!({ "rules": rules, "events": events, "active": active, "profiles":profiles,
+        "journal":state.alerts.journal_status() }),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct MonitorProfileReq {
+    host_id: String,
+    section: String,
+    custom: bool,
+}
+
+async fn set_monitor_profile(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MonitorProfileReq>,
+) -> Response {
+    if !matches!(req.section.as_str(), "rules" | "notifications")
+        || req.host_id == "*"
+        || (req.host_id != "local"
+            && !state
+                .ring
+                .fleet_summaries(Utc::now().timestamp_millis())
+                .iter()
+                .any(|h| h.id == req.host_id))
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid"}))).into_response();
+    }
+    if state
+        .alerts
+        .switch_profile(&req.host_id, &req.section, req.custom)
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    Json(json!({"ok":true})).into_response()
 }
 
 #[derive(Deserialize)]
 struct CreateAlertRuleReq {
+    id: Option<String>,
+    severity: Option<String>,
+    #[serde(default)]
+    clear_webhook: bool,
     name: String,
     #[serde(default = "default_star")]
     host_id: String,
@@ -897,16 +1018,67 @@ async fn create_alert_rule(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateAlertRuleReq>,
 ) -> Response {
+    let previous = req.id.as_ref().and_then(|id| {
+        state
+            .storage
+            .list_alert_rules()
+            .ok()?
+            .into_iter()
+            .find(|r| &r.id == id)
+    });
+    let severity = req.severity.unwrap_or_else(|| "crit".into());
+    if req.name.trim().is_empty()
+        || req.name.len() > 160
+        || req.name.contains(['\n', '\r'])
+        || req.host_id.is_empty()
+        || !matches!(severity.as_str(), "warn" | "crit")
+        || !crate::alerts::PRESETS.iter().any(|p| p.0 == req.metric)
+        || req.duration_s > 604800
+        || !(0.0..=match req.metric.as_str() {
+            "gpu_temp_c" => 150.,
+            "disk_latency" => 60_000.,
+            _ => 100.,
+        })
+            .contains(&req.threshold)
+        || (crate::alerts::instantaneous(&req.metric) && req.duration_s != 0)
+        || (crate::alerts::binary(&req.metric) && req.threshold != 1.)
+        || req
+            .webhook_url
+            .as_deref()
+            .is_some_and(|u| !u.is_empty() && !notifications::valid_url(u, false))
+        || (req.id.is_some() && previous.is_none())
+        || previous.as_ref().is_some_and(|r| {
+            r.host_id != req.host_id || (r.id.starts_with("builtin-") && r.metric != req.metric)
+        })
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid"}))).into_response();
+    }
     let rule = AlertRule {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: req.name,
+        id: req.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        name: req.name.trim().into(),
+        severity,
         host_id: req.host_id,
         metric: req.metric,
         threshold: req.threshold,
         duration_s: req.duration_s,
-        webhook_url: req.webhook_url.filter(|s| !s.trim().is_empty()),
+        webhook_url: if req.clear_webhook {
+            None
+        } else {
+            req.webhook_url
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| previous.as_ref()?.webhook_url.clone())
+        },
         enabled: req.enabled,
     };
+    if rule.host_id != "*"
+        && previous.is_none()
+        && state
+            .alerts
+            .switch_profile(&rule.host_id, "rules", true)
+            .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     if let Err(e) = state.storage.upsert_alert_rule(&rule) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -914,14 +1086,27 @@ async fn create_alert_rule(
         )
             .into_response();
     }
+    if previous.is_some_and(|old| {
+        old.enabled != rule.enabled
+            || old.metric != rule.metric
+            || old.threshold != rule.threshold
+            || old.duration_s != rule.duration_s
+            || old.severity != rule.severity
+    }) && state.alerts.clear(Some(&rule.id), None).is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     (StatusCode::CREATED, Json(rule)).into_response()
 }
 
-async fn delete_alert_rule(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Response {
-    let _ = state.storage.delete_alert_rule(&id);
+async fn delete_alert_rule(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if id.starts_with("builtin-") {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"builtin"}))).into_response();
+    }
+    if state.storage.delete_alert_rule(&id).is_err() || state.alerts.clear(Some(&id), None).is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -972,8 +1157,8 @@ async fn agent_ingest(
     };
     let _ = state.write_tx.try_send(pending);
 
-    let rules = state.storage.list_alert_rules().unwrap_or_default();
-    for ev in state.alerts.evaluate(&snap, &rules, &state.storage) {
+    let rules = state.storage.rules_for(&snap.host_id).unwrap_or_default();
+    for ev in state.alerts.evaluate(&snap, &rules) {
         let _ = state.events.send(StreamEvent::Alert(ev));
     }
 

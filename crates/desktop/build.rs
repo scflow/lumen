@@ -1,6 +1,8 @@
 fn main() {
     // Rebuild the native resources when the app icon is regenerated.
     println!("cargo:rerun-if-changed=icons");
+    // Refresh the ACL even when the cached build predates the permissions directory.
+    println!("cargo:rerun-if-changed=permissions");
 
     // Only local debug builds may seed from this machine's workspace.
     if std::env::var("PROFILE").as_deref() == Ok("debug") {

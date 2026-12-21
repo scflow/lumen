@@ -1,3 +1,5 @@
+import type { CollectionIssue } from './types';
+
 export type Lang = 'zh' | 'en';
 
 const dict = {
@@ -20,10 +22,12 @@ const dict = {
     'sidebar.nodes': '节点',
     'sidebar.add_host': '添加主机',
     'sidebar.search': '命令面板',
-    'settings.title': '设置',
+    'nav.settings': '设置',
+    'settings.general': '通用',
     'settings.appearance': '外观',
     'settings.system': '系统',
     'updates.check': '检查更新',
+    'updates.back': '返回设置',
     'updates.checking': '正在检查…',
     'updates.current': '已是最新版本',
     'updates.available': '发现新版本',
@@ -39,6 +43,7 @@ const dict = {
     'updates.restart': '安装完成后，Lumen 将自动重启。',
     'updates.downloading': '正在下载更新…',
     'updates.installing': '正在校验并安装…',
+    'updates.incomplete': '更新未完成',
     'updates.install_failed': '更新失败，请检查网络或稍后重试。',
     'updates.changed': '发布版本已变化，请重新检查更新。',
     'process.elapsed': '运行时间',
@@ -56,6 +61,22 @@ const dict = {
     'status.online': '在线',
     'status.offline': '离线',
     'status.waiting': '等待数据',
+    'probe.system': '系统',
+    'probe.partial': '部分指标',
+    'probe.temperature': '温度',
+    'probe.processes': '进程',
+    'probe.mounts': '磁盘空间',
+    'probe.disks': '物理磁盘',
+    'probe.disk_io': '磁盘 I/O',
+    'probe.network': '网络',
+    'probe.ports': '监听端口',
+    'probe.docker': 'Docker',
+    'probe.gpu': 'GPU',
+    'probe.timeout': '采集超时',
+    'probe.failed': '采集失败',
+    'probe.retry': '将自动重试',
+    'probe.last': '正在显示上次采样',
+    'probe.empty': '暂时无法获取数据',
     'common.local': '本机',
     'common.time_range': '时间范围',
     'common.cores': '核',
@@ -160,6 +181,9 @@ const dict = {
     'hosts.submit_ssh': '添加并开始采集',
     'hosts.submit_agent': '预注册节点',
     'alerts.rules': '告警规则',
+    'alerts.active': '当前告警',
+    'alerts.critical': '含严重告警',
+    'alerts.warning': '仅警告',
     'alerts.events': '触发记录',
     'alerts.rule_name': '规则名称（如 GPU 过热）',
     'alerts.webhook': 'Webhook 通知地址（可选，支持飞书 / Discord / 自定义）',
@@ -196,10 +220,12 @@ const dict = {
     'sidebar.nodes': 'Nodes',
     'sidebar.add_host': 'Add Host',
     'sidebar.search': 'Command',
-    'settings.title': 'Settings',
+    'nav.settings': 'Settings',
+    'settings.general': 'General',
     'settings.appearance': 'Appearance',
     'settings.system': 'System',
     'updates.check': 'Check for updates',
+    'updates.back': 'Back to settings',
     'updates.checking': 'Checking…',
     'updates.current': 'Up to date',
     'updates.available': 'New version available',
@@ -215,6 +241,7 @@ const dict = {
     'updates.restart': 'Lumen will restart after installation.',
     'updates.downloading': 'Downloading update…',
     'updates.installing': 'Verifying and installing…',
+    'updates.incomplete': 'Update incomplete',
     'updates.install_failed': 'Update failed. Check your connection or try again later.',
     'updates.changed': 'The release has changed. Check for updates again.',
     'process.elapsed': 'Elapsed',
@@ -232,6 +259,22 @@ const dict = {
     'status.online': 'Online',
     'status.offline': 'Offline',
     'status.waiting': 'Pending',
+    'probe.system': 'System',
+    'probe.partial': 'Partial metric',
+    'probe.temperature': 'Temperature',
+    'probe.processes': 'Process',
+    'probe.mounts': 'Disk space',
+    'probe.disks': 'Physical disk',
+    'probe.disk_io': 'Disk I/O',
+    'probe.network': 'Network',
+    'probe.ports': 'Listening port',
+    'probe.docker': 'Docker',
+    'probe.gpu': 'GPU',
+    'probe.timeout': 'collection timed out',
+    'probe.failed': 'collection failed',
+    'probe.retry': 'Will retry automatically',
+    'probe.last': 'Showing last sample',
+    'probe.empty': 'Data temporarily unavailable',
     'common.local': 'Local',
     'common.time_range': 'Time range',
     'common.cores': 'cores',
@@ -336,6 +379,9 @@ const dict = {
     'hosts.submit_ssh': 'Add & Start Polling',
     'hosts.submit_agent': 'Register Node',
     'alerts.rules': 'Alert Rules',
+    'alerts.active': 'Active alerts',
+    'alerts.critical': 'Includes critical alerts',
+    'alerts.warning': 'Warnings only',
     'alerts.events': 'Recent Events',
     'alerts.rule_name': 'Rule name (e.g. GPU Hot)',
     'alerts.webhook': 'Optional Webhook URL (Feishu / Discord / Custom)',
@@ -388,6 +434,14 @@ class I18nStore {
 
   t(key: I18nKey): string {
     return dict[this.lang][key];
+  }
+
+  collectionIssues(issues?: CollectionIssue[]): string {
+    return (issues ?? []).map(({ source, kind }) => {
+      const label = this.t(`probe.${source}`);
+      const space = this.lang === 'en' || /[A-Za-z]$/.test(label) ? ' ' : '';
+      return label + space + this.t(`probe.${kind}`);
+    }).join(' · ');
   }
 }
 

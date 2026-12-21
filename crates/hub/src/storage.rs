@@ -9,7 +9,7 @@ use lumen_core::{
     AiServerConfig, AlertEvent, AlertRule, DiskIoPoint, DiskSeries, GpuPoint, GpuProcPoint,
     GpuSeries, HistoryResponse, HostMode, HostRecord, MetricPoint,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -25,7 +25,7 @@ pub struct PendingSample {
 
 pub struct Storage {
     data_dir: PathBuf,
-    meta: Mutex<Connection>,
+    pub(crate) meta: Mutex<Connection>,
 }
 
 impl Storage {
@@ -34,7 +34,7 @@ impl Storage {
         std::fs::create_dir_all(&data_dir)?;
 
         let meta_path = data_dir.join("meta.db");
-        let conn = open_sqlite(&meta_path)?;
+        let mut conn = open_sqlite(&meta_path)?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS hosts (
@@ -76,12 +76,57 @@ impl Storage {
                 ts INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_alert_events_ts ON alert_events(ts DESC);
+            CREATE TABLE IF NOT EXISTS notification_channels (
+                id TEXT PRIMARY KEY, settings TEXT NOT NULL, credentials BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS host_baselines (
+                host_id TEXT PRIMARY KEY, data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS notification_queue (
+                channel_id TEXT NOT NULL, event_id INTEGER NOT NULL, reminder INTEGER NOT NULL DEFAULT 0,
+                due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(channel_id,event_id)
+            );
+            CREATE TABLE IF NOT EXISTS notification_log (
+                id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, channel_name TEXT NOT NULL,
+                title TEXT NOT NULL, result TEXT NOT NULL, ts INTEGER NOT NULL
+            );
             "#,
         )?;
 
         // Idempotent migration for existing meta.db without ssh_key_path
         let _ = conn.execute("ALTER TABLE hosts ADD COLUMN ssh_key_path TEXT", []);
 
+        for (table, column, spec) in [
+            ("alert_rules", "severity", "TEXT NOT NULL DEFAULT 'crit'"),
+            ("alert_events", "subject", "TEXT NOT NULL DEFAULT ''"),
+            ("alert_events", "started_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("alert_events", "active", "INTEGER NOT NULL DEFAULT 0"),
+            ("alert_events", "one_shot", "INTEGER NOT NULL DEFAULT 0"),
+            ("notification_log", "host_ids", "TEXT NOT NULL DEFAULT '[]'"),
+        ] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+                [table, column],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {spec}"),
+                    [],
+                )?;
+            }
+        }
+        conn.execute("CREATE INDEX IF NOT EXISTS active_alerts ON alert_events(rule_id,host_id,subject) WHERE active=1", [])?;
+        for (metric, name, threshold, seconds, severity, enabled) in crate::alerts::PRESETS {
+            conn.execute(
+                "INSERT OR IGNORE INTO alert_rules(id,name,host_id,metric,threshold,duration_s,severity,enabled)
+                 VALUES(?1,?2,'*',?3,?4,?5,?6,?7)",
+                params![format!("builtin-{metric}"),name,metric,threshold,seconds,severity,enabled],
+            )?;
+        }
+
+        crate::profiles::initialize(&mut conn)?;
         Ok(Self {
             data_dir,
             meta: Mutex::new(conn),
@@ -147,8 +192,11 @@ impl Storage {
     }
 
     pub fn delete_host(&self, id: &str) -> Result<()> {
-        let conn = self.meta.lock().expect("meta lock");
-        conn.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
+        let mut conn = self.meta.lock().expect("meta lock");
+        let tx = conn.transaction()?;
+        crate::profiles::remove_host(&tx, id)?;
+        tx.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -192,10 +240,21 @@ impl Storage {
 
     pub fn list_alert_rules(&self) -> Result<Vec<AlertRule>> {
         let conn = self.meta.lock().expect("meta lock");
+        Self::read_rules(&conn, None)
+    }
+
+    pub fn rules_for(&self, host: &str) -> Result<Vec<AlertRule>> {
+        let conn = self.meta.lock().expect("meta lock");
+        let owner = crate::profiles::owner(&conn, host, "rules")?;
+        Self::read_rules(&conn, Some(owner))
+    }
+
+    fn read_rules(conn: &Connection, owner: Option<&str>) -> Result<Vec<AlertRule>> {
         let mut stmt = conn.prepare(
-            "SELECT id, name, host_id, metric, threshold, duration_s, webhook_url, enabled FROM alert_rules ORDER BY name",
+            "SELECT id, name, host_id, metric, threshold, duration_s, webhook_url, enabled, severity FROM alert_rules
+             WHERE (?1 IS NULL OR host_id=?1) ORDER BY rowid",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([owner], |r| {
             let enabled: i64 = r.get(7)?;
             Ok(AlertRule {
                 id: r.get(0)?,
@@ -206,6 +265,7 @@ impl Storage {
                 duration_s: r.get::<_, i64>(5)? as u32,
                 webhook_url: r.get(6)?,
                 enabled: enabled != 0,
+                severity: r.get(8)?,
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -214,12 +274,12 @@ impl Storage {
     pub fn upsert_alert_rule(&self, rule: &AlertRule) -> Result<()> {
         let conn = self.meta.lock().expect("meta lock");
         conn.execute(
-            "INSERT INTO alert_rules(id, name, host_id, metric, threshold, duration_s, webhook_url, enabled)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO alert_rules(id, name, host_id, metric, threshold, duration_s, webhook_url, enabled, severity)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, host_id=excluded.host_id, metric=excluded.metric,
                 threshold=excluded.threshold, duration_s=excluded.duration_s,
-                webhook_url=excluded.webhook_url, enabled=excluded.enabled",
+                webhook_url=excluded.webhook_url, enabled=excluded.enabled, severity=excluded.severity",
             params![
                 rule.id,
                 rule.name,
@@ -228,7 +288,7 @@ impl Storage {
                 rule.threshold,
                 rule.duration_s as i64,
                 rule.webhook_url,
-                if rule.enabled { 1 } else { 0 }
+                rule.enabled, rule.severity
             ],
         )?;
         Ok(())
@@ -240,11 +300,20 @@ impl Storage {
         Ok(())
     }
 
-    pub fn insert_alert_event(&self, ev: &AlertEvent) -> Result<i64> {
-        let conn = self.meta.lock().expect("meta lock");
-        conn.execute(
-            "INSERT INTO alert_events(rule_id, rule_name, host_id, severity, value, threshold, message, ts)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    pub fn insert_alert_event(&self, ev: &AlertEvent, rule: &AlertRule) -> Result<i64> {
+        let mut conn = self.meta.lock().expect("meta lock");
+        let tx = conn.transaction()?;
+        anyhow::ensure!(
+            crate::profiles::owner(&tx, &ev.host_id, "rules")? == rule.host_id,
+            "Alert profile changed"
+        );
+        if !ev.one_shot {
+            tx.execute("UPDATE alert_events SET active=0 WHERE active=1 AND rule_id=? AND host_id=? AND subject=?",
+                params![ev.rule_id, ev.host_id, ev.subject])?;
+        }
+        tx.execute(
+            "INSERT INTO alert_events(rule_id, rule_name, host_id, severity, value, threshold, message, ts, subject, started_at, active, one_shot)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 ev.rule_id,
                 ev.rule_name,
@@ -253,32 +322,44 @@ impl Storage {
                 ev.value,
                 ev.threshold,
                 ev.message,
-                ev.ts
+                ev.ts, ev.subject, ev.started_at, ev.severity != "resolved" && !ev.one_shot, ev.one_shot
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        crate::notifications::enqueue(&tx, ev, rule, id)?;
+        tx.commit()?;
+        Ok(id)
     }
 
-    pub fn list_alert_events(&self, limit: usize) -> Result<Vec<AlertEvent>> {
+    pub fn list_alert_events(&self, active: bool) -> Result<Vec<AlertEvent>> {
         let conn = self.meta.lock().expect("meta lock");
-        let mut stmt = conn.prepare(
-            "SELECT id, rule_id, rule_name, host_id, severity, value, threshold, message, ts
-             FROM alert_events ORDER BY ts DESC, id DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok(AlertEvent {
-                id: r.get(0)?,
-                rule_id: r.get(1)?,
-                rule_name: r.get(2)?,
-                host_id: r.get(3)?,
-                severity: r.get(4)?,
-                value: r.get(5)?,
-                threshold: r.get(6)?,
-                message: r.get(7)?,
-                ts: r.get(8)?,
-            })
-        })?;
+        let filter = if active {
+            "WHERE active=1 ORDER BY id DESC"
+        } else {
+            "ORDER BY id DESC LIMIT 100"
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, rule_id, rule_name, host_id, severity, value, threshold, message, ts, subject, started_at, one_shot
+             FROM alert_events {filter}"))?;
+        let rows = stmt.query_map([], Self::read_alert)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub(crate) fn read_alert(r: &rusqlite::Row<'_>) -> rusqlite::Result<AlertEvent> {
+        Ok(AlertEvent {
+            one_shot: r.get(11)?,
+            id: r.get(0)?,
+            rule_id: r.get(1)?,
+            rule_name: r.get(2)?,
+            host_id: r.get(3)?,
+            severity: r.get(4)?,
+            value: r.get(5)?,
+            threshold: r.get(6)?,
+            message: r.get(7)?,
+            ts: r.get(8)?,
+            subject: r.get(9)?,
+            started_at: r.get(10)?,
+        })
     }
 
     // ── Weekly Sharded Time-Series Writes & Queries ──────────────────────────
@@ -646,7 +727,10 @@ impl Storage {
         }
 
         // Fold hot un-flushed in-memory points so charts are always up-to-the-second!
-        for p in hot_points.iter().filter(|p| p.ts > max_db_ts && p.ts >= since_ts) {
+        for p in hot_points
+            .iter()
+            .filter(|p| p.ts > max_db_ts && p.ts >= since_ts)
+        {
             let b = (p.ts / bucket_sec) * bucket_sec;
             let acc = host_buckets.entry(b).or_default();
             acc.cnt += 1;
@@ -671,7 +755,10 @@ impl Storage {
             acc.net_rx += p.net_rx_mb_s as f64;
             acc.net_tx += p.net_tx_mb_s as f64;
         }
-        for d in hot_disk.iter().filter(|d| d.ts > max_db_ts && d.ts >= since_ts) {
+        for d in hot_disk
+            .iter()
+            .filter(|d| d.ts > max_db_ts && d.ts >= since_ts)
+        {
             let b = (d.ts / bucket_sec) * bucket_sec;
             let e = disk_buckets.entry((d.device.clone(), b)).or_default();
             e.0 += d.read_mb_s as f64;
@@ -682,7 +769,10 @@ impl Storage {
             }
             e.3 += 1;
         }
-        for g in hot_gpu.iter().filter(|g| g.ts > max_db_ts && g.ts >= since_ts) {
+        for g in hot_gpu
+            .iter()
+            .filter(|g| g.ts > max_db_ts && g.ts >= since_ts)
+        {
             let b = (g.ts / bucket_sec) * bucket_sec;
             let e = gpu_buckets.entry((g.gpu_index, b)).or_default();
             if let Some(v) = g.util_pct {
@@ -749,14 +839,17 @@ impl Storage {
             resp.timestamps.push(b);
             resp.cpu.push(Some(round1(acc.cpu / cnt)));
             resp.mem_pct.push(Some(round1(acc.mem_pct / cnt)));
-            resp.gpu_util.push(acc.gpu_util_max.map(|v| round1(v as f64)));
+            resp.gpu_util
+                .push(acc.gpu_util_max.map(|v| round1(v as f64)));
             resp.vram_used_gb.push(
                 (acc.vram_cnt > 0)
                     .then(|| round2((acc.vram_used_mb / acc.vram_cnt as f64) / 1024.0)),
             );
-            resp.gpu_power
-                .push((acc.gpu_power_cnt > 0).then(|| round1(acc.gpu_power / acc.gpu_power_cnt as f64)));
-            resp.gpu_temp.push(acc.gpu_temp_max.map(|v| round1(v as f64)));
+            resp.gpu_power.push(
+                (acc.gpu_power_cnt > 0).then(|| round1(acc.gpu_power / acc.gpu_power_cnt as f64)),
+            );
+            resp.gpu_temp
+                .push(acc.gpu_temp_max.map(|v| round1(v as f64)));
             resp.disk_read.push(Some(round3(acc.disk_read / cnt)));
             resp.disk_write.push(Some(round3(acc.disk_write / cnt)));
             resp.net_rx.push(Some(round3(acc.net_rx / cnt)));
@@ -764,7 +857,9 @@ impl Storage {
         }
 
         for ((dev, b), (rd, wr, ut, cnt, ucnt)) in disk_buckets {
-            let Some(&idx) = ts_index.get(&b) else { continue };
+            let Some(&idx) = ts_index.get(&b) else {
+                continue;
+            };
             let s = resp.disk_devices.entry(dev).or_insert_with(|| DiskSeries {
                 read_mb_s: vec![None; n],
                 write_mb_s: vec![None; n],
@@ -779,7 +874,9 @@ impl Storage {
         }
 
         for ((gidx, b), e) in gpu_buckets {
-            let Some(&idx) = ts_index.get(&b) else { continue };
+            let Some(&idx) = ts_index.get(&b) else {
+                continue;
+            };
             let s = resp.gpu_series.entry(gidx).or_insert_with(|| GpuSeries {
                 util_pct: vec![None; n],
                 vram_used_gb: vec![None; n],
@@ -822,7 +919,9 @@ impl Storage {
                 ranked.into_iter().take(16).map(|(k, _)| k).collect();
 
             for ((svc, b), (vr, cnt)) in svc_buckets {
-                let Some(&idx) = ts_index.get(&b) else { continue };
+                let Some(&idx) = ts_index.get(&b) else {
+                    continue;
+                };
                 let gb = round2((vr / cnt.max(1) as f64) / 1024.0);
                 let key = if top_set.contains(&svc) {
                     svc
@@ -1015,52 +1114,50 @@ mod tests {
         let store = Storage::open(&tmp).unwrap();
         let now = Utc::now().timestamp();
 
-        let batch = vec![
-            PendingSample {
-                host_id: "local".into(),
-                point: MetricPoint {
-                    ts: now - 30,
-                    cpu_pct: 25.0,
-                    mem_pct: 40.0,
-                    mem_used_gb: 16.0,
-                    load1: Some(1.0),
-                    gpu_util_max: Some(60.0),
-                    vram_used_mb: Some(10240.0),
-                    vram_total_mb: Some(24576.0),
-                    gpu_temp_max: Some(65.0),
-                    gpu_power_w: Some(220.0),
-                    disk_read_mb_s: 12.5,
-                    disk_write_mb_s: 3.25,
-                    net_rx_mb_s: 1.5,
-                    net_tx_mb_s: 0.5,
-                },
-                disk_points: vec![DiskIoPoint {
-                    ts: now - 30,
-                    device: "nvme0n1".into(),
-                    read_mb_s: 12.5,
-                    write_mb_s: 3.25,
-                    util_pct: Some(18.0),
-                    read_lat_ms: Some(0.4),
-                    write_lat_ms: Some(0.6),
-                }],
-                gpu_points: vec![GpuPoint {
-                    ts: now - 30,
-                    gpu_index: 0,
-                    util_pct: Some(60.0),
-                    vram_used_mb: 10240.0,
-                    temp_c: Some(65.0),
-                    power_w: Some(220.0),
-                    fan_pct: Some(55),
-                    clock_mhz: Some(1410),
-                    throttled: false,
-                }],
-                gpu_proc_points: vec![GpuProcPoint {
-                    ts: now - 30,
-                    service: "host:python".into(),
-                    vram_used_mb: 8192.0,
-                }],
+        let batch = vec![PendingSample {
+            host_id: "local".into(),
+            point: MetricPoint {
+                ts: now - 30,
+                cpu_pct: 25.0,
+                mem_pct: 40.0,
+                mem_used_gb: 16.0,
+                load1: Some(1.0),
+                gpu_util_max: Some(60.0),
+                vram_used_mb: Some(10240.0),
+                vram_total_mb: Some(24576.0),
+                gpu_temp_max: Some(65.0),
+                gpu_power_w: Some(220.0),
+                disk_read_mb_s: 12.5,
+                disk_write_mb_s: 3.25,
+                net_rx_mb_s: 1.5,
+                net_tx_mb_s: 0.5,
             },
-        ];
+            disk_points: vec![DiskIoPoint {
+                ts: now - 30,
+                device: "nvme0n1".into(),
+                read_mb_s: 12.5,
+                write_mb_s: 3.25,
+                util_pct: Some(18.0),
+                read_lat_ms: Some(0.4),
+                write_lat_ms: Some(0.6),
+            }],
+            gpu_points: vec![GpuPoint {
+                ts: now - 30,
+                gpu_index: 0,
+                util_pct: Some(60.0),
+                vram_used_mb: 10240.0,
+                temp_c: Some(65.0),
+                power_w: Some(220.0),
+                fan_pct: Some(55),
+                clock_mhz: Some(1410),
+                throttled: false,
+            }],
+            gpu_proc_points: vec![GpuProcPoint {
+                ts: now - 30,
+                service: "host:python".into(),
+                vram_used_mb: 8192.0,
+            }],
+        }];
 
         store.flush_batch(&batch).unwrap();
         let hist = store

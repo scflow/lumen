@@ -6,9 +6,15 @@ export type TabId =
   | 'network'
   | 'gpu'
   | 'containers'
-  | 'hosts';
+  | 'hosts'
+  | 'settings';
 export type TimeRange = '15m' | '1h' | '6h' | '24h' | '7d';
 export type ThemeMode = 'system' | 'dark' | 'light';
+
+export interface CollectionIssue {
+  source: 'system' | 'partial' | 'temperature' | 'processes' | 'mounts' | 'disks' | 'disk_io' | 'network' | 'ports' | 'docker' | 'gpu';
+  kind: 'timeout' | 'failed';
+}
 
 export interface HostSnapshot {
   host_id: string;
@@ -20,6 +26,7 @@ export interface HostSnapshot {
   machine_model: string | null;
   uptime_s: number;
   at_ms: number;
+  collection_issues?: CollectionIssue[];
   cpu: {
     usage_pct: number;
     cores: number;
@@ -315,6 +322,7 @@ export interface HostSummary {
   os_family: string;
   os_name: string;
   last_seen_ms: number;
+  collection_issues?: CollectionIssue[];
   cpu_pct: number | null;
   mem_pct: number | null;
   gpu_count: number;
@@ -378,14 +386,18 @@ export interface AlertRule {
   metric: string;
   threshold: number;
   duration_s: number;
-  webhook_url: string | null;
+  severity: 'warn' | 'crit';
+  has_webhook?: boolean;
   enabled: boolean;
 }
 
 export interface AlertEvent {
   id: number;
+  one_shot?: boolean;
   rule_id: string;
   rule_name: string;
+  subject: string;
+  started_at: number;
   host_id: string;
   severity: 'warn' | 'crit' | 'resolved';
   value: number;

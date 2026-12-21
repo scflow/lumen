@@ -6,7 +6,10 @@
 
 pub mod alerts;
 pub mod api;
+mod diagnostics;
 pub mod mcp;
+pub mod notifications;
+mod profiles;
 pub mod ring;
 pub mod ssh_config;
 pub mod ssh_poller;
@@ -157,7 +160,7 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
         ring,
         storage: storage.clone(),
         collector,
-        alerts: AlertEngine::new(),
+        alerts: AlertEngine::new(storage.clone())?,
         events: events_tx,
         shutdown: cancel.clone(),
         write_tx,
@@ -190,6 +193,9 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
             ssh_poller::run_ssh_poller(state, Duration::from_secs(ssh_secs), cancel).await
         })
     };
+
+    let alert_handle = tokio::spawn(alerts::monitor(state.clone()));
+    let deliveries = tokio::spawn(notifications::run(state.clone()));
 
     // 3) Periodic weekly-shard retention pruner
     let prune_handle = {
@@ -250,6 +256,8 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
         let _ = collector_handle.await;
         let _ = ssh_handle.await;
         let _ = prune_handle.await;
+        let _ = alert_handle.await;
+        let _ = deliveries.await;
         if let Some(h) = mcp_handle {
             let _ = h.await;
         }
@@ -267,11 +275,7 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
     })
 }
 
-async fn run_local_collector(
-    state: Arc<AppState>,
-    period: Duration,
-    cancel: CancellationToken,
-) {
+async fn run_local_collector(state: Arc<AppState>, period: Duration, cancel: CancellationToken) {
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -297,8 +301,8 @@ async fn run_local_collector(
                     warn!("Metric write queue full — dropping one disk write (live memory unaffected)");
                 }
 
-                let rules = state.storage.list_alert_rules().unwrap_or_default();
-                for ev in state.alerts.evaluate(&snap, &rules, &state.storage) {
+                let rules = state.storage.rules_for(&snap.host_id).unwrap_or_default();
+                for ev in state.alerts.evaluate(&snap, &rules) {
                     let _ = state.events.send(StreamEvent::Alert(ev));
                 }
 

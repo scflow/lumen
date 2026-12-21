@@ -24,8 +24,18 @@ const VALID_TABS: TabId[] = [
   'gpu',
   'containers',
   'hosts',
+  'settings',
 ];
+export const ZOOM_STEPS = [0.5, 0.65, 0.75, 0.85, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.75, 2.0];
 const VALID_RANGES: TimeRange[] = ['15m', '1h', '6h', '24h', '7d'];
+export type SettingsSection = 'general' | 'rules' | 'notifications' | 'items' | 'channels' | 'deliveries';
+type Location = {
+  tab: TabId;
+  section: SettingsSection;
+  alerts: 'fleet' | 'events';
+  profile: string;
+  host: string;
+};
 
 class LumenStore {
   tab = $state<TabId>('overview');
@@ -44,10 +54,36 @@ class LumenStore {
 
   aiConfigs = $state<AiServerConfig[]>([]);
   alertRules = $state<AlertRule[]>([]);
+  monitorHost = $state('*');
+  monitorProfiles = $state<{ host_id:string; section:'rules'|'notifications'; custom:boolean }[]>([]);
+  monitorOwner(section:'rules'|'notifications', id=this.monitorHost) {
+    return this.monitorProfiles.some(p=>p.host_id===id && p.section===section && p.custom) ? id : '*';
+  }
+  setMonitorHost(id:string) {
+    if(id!==this.monitorHost) this.visit({...this.location(),profile:id});
+  }
+  private updateFleet(hosts:HostSummary[]) {
+    this.fleet=hosts;
+    if(this.monitorHost!=='*' && !hosts.some(h=>h.id===this.monitorHost)) {
+      this.monitorHost='*';
+      this.syncUrl();
+    }
+  }
   alertEvents = $state<AlertEvent[]>([]);
+  journalStatus = $state<Record<string,{status:'ok'|'unavailable'|'gap';checked:number}>>({});
+  activeAlerts = $state<AlertEvent[]>([]);
+  hasCriticalAlerts = $derived(this.activeAlerts.some(event => event.severity === 'crit'));
+  alertSection = $state<'fleet' | 'events'>('fleet');
+  settingsSection = $state<SettingsSection>('general');
+  private past = $state.raw<Location[]>([]);
+  private future = $state.raw<Location[]>([]);
+  canBack = $derived(this.past.length>0);
+  canForward = $derived(this.future.length>0);
+  fromSettings = $derived(this.past.at(-1)?.tab==='settings');
+  alertError = $state(false);
+  private alertsRequest = 0;
 
   commandOpen = $state<boolean>(false);
-  settingsOpen = $state<boolean>(false);
   addHostOpen = $state<boolean>(false);
   addHostOrigin: DOMRect | undefined;
   addHostTab = $state<'config' | 'ssh' | 'agent'>('config');
@@ -80,6 +116,12 @@ class LumenStore {
 
   constructor() {
     this.hydrateFromUrlAndStorage();
+    if(this.tab==='settings'){
+      const current=this.location();
+      this.past=[{...current,tab:'overview'}];
+      if(current.section!=='general') this.past.push({...current,section:'general'});
+      if(['channels','items','deliveries'].includes(current.section)) this.past.push({...current,section:'notifications'});
+    }
   }
 
   private hydrateFromUrlAndStorage() {
@@ -88,8 +130,23 @@ class LumenStore {
     const t = params.get('tab');
     if (t === 'system') this.tab = 'compute';
     else if (t && VALID_TABS.includes(t as TabId)) this.tab = t as TabId;
+    const section = params.get('section');
+    if (this.tab === 'hosts' && section === 'events') this.alertSection = section;
+    if ((this.tab === 'hosts' || this.tab === 'settings') &&
+        (section === 'rules' || section === 'notifications' || section === 'items' ||
+          section === 'channels' || section === 'deliveries')) {
+      this.settingsSection = section;
+      // Keep links to the previous Hosts & Alerts configuration tabs usable.
+      if (this.tab === 'hosts') {
+        this.tab = 'settings';
+        const url = new URL(window.location.href);
+        url.searchParams.set('tab', 'settings');
+        window.history.replaceState({}, '', url);
+      }
+    }
     const h = params.get('host');
     if (h) this.hostId = h;
+    this.monitorHost = params.get('profile') || '*';
     const r = params.get('range') as TimeRange | null;
     if (r && VALID_RANGES.includes(r)) this.range = r;
 
@@ -107,7 +164,12 @@ class LumenStore {
     if (typeof window === 'undefined') return;
     const url = new URL(window.location.href);
     url.searchParams.set('tab', this.tab);
+    if (this.tab === 'hosts') url.searchParams.set('section', this.alertSection);
+    else if (this.tab === 'settings') url.searchParams.set('section', this.settingsSection);
+    else url.searchParams.delete('section');
     url.searchParams.set('host', this.hostId);
+    if(this.tab==='settings' && this.settingsSection!=='general' && this.monitorHost!=='*') url.searchParams.set('profile',this.monitorHost);
+    else url.searchParams.delete('profile');
     url.searchParams.set('range', this.range);
     window.history.replaceState({}, '', url);
   }
@@ -148,10 +210,65 @@ class LumenStore {
     });
   }
 
+  private location():Location {
+    return {tab:this.tab,section:this.settingsSection,alerts:this.alertSection,profile:this.monitorHost,host:this.hostId};
+  }
+
+  showAlerts(alerts: typeof this.alertSection) {
+    this.visit({...this.location(),tab:'hosts',alerts});
+  }
+
+  showSettings(section: SettingsSection = 'general',profile=this.tab==='settings'?this.monitorHost:'*') {
+    this.visit({...this.location(),tab:'settings',section,profile});
+  }
+
   setTab(tab: TabId) {
+    this.visit({...this.location(),tab});
+  }
+
+  back(){
+    const last=this.past.at(-1);
+    if(!last)return;
+    this.future=[...this.future,this.location()];
+    this.past=this.past.slice(0,-1);
+    this.restore(last);
+  }
+
+  forward(){
+    const next=this.future.at(-1);
+    if(!next)return;
+    this.past=[...this.past,this.location()];
+    this.future=this.future.slice(0,-1);
+    this.restore(next);
+  }
+
+  leaveSettings(){
+    const previous=[...this.past].reverse().find(v=>v.tab!=='settings');
+    this.visit(previous??{...this.location(),tab:'overview'});
+  }
+
+  private visit(next:Location){
+    const current=this.location();
+    if(current.tab===next.tab && current.section===next.section && current.alerts===next.alerts &&
+        current.profile===next.profile && current.host===next.host) return;
+    this.past=[...this.past.slice(-63),current];
+    this.future=[];
+    this.restore(next);
+  }
+
+  private restore(next:Location) {
+    const {tab,section,alerts,profile,host}=next;
+    const exists=(id:string)=>!this.fleet.length||this.fleet.some(h=>h.id===id);
+    if(tab==='settings'||this.tab==='settings')document.querySelector('.workspace-main')?.scrollTo(0,0);
+    this.settingsSection=section;
+    this.alertSection=alerts;
+    this.monitorHost=profile==='*'||exists(profile)?profile:'*';
     this.tab = tab;
+    if(host!==this.hostId && exists(host))this.setHost(host);
     this.syncUrl();
-    if (tab === 'hosts') {
+    if (tab === 'settings') {
+      this.fetchAlerts();
+    } else if (tab === 'hosts') {
       this.fetchAlerts();
       this.fetchHostRecords();
     } else if (tab === 'gpu') {
@@ -251,14 +368,12 @@ class LumenStore {
   }
 
   zoomIn() {
-    const steps = [0.5, 0.65, 0.75, 0.85, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.75, 2.0];
-    const next = steps.find((s) => s > this.zoom + 0.005) ?? 2.0;
+    const next = ZOOM_STEPS.find((s) => s > this.zoom + 0.005) ?? 2.0;
     this.setZoom(next);
   }
 
   zoomOut() {
-    const steps = [0.5, 0.65, 0.75, 0.85, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.75, 2.0];
-    const prev = [...steps].reverse().find((s) => s < this.zoom - 0.005) ?? 0.5;
+    const prev = [...ZOOM_STEPS].reverse().find((s) => s < this.zoom - 0.005) ?? 0.5;
     this.setZoom(prev);
   }
 
@@ -273,6 +388,7 @@ class LumenStore {
 
     es.onopen = () => {
       this.connected = true;
+      this.fetchAlerts();
     };
 
     es.onmessage = (e) => {
@@ -283,7 +399,7 @@ class LumenStore {
           | { type: 'alert'; data: AlertEvent };
 
         if (msg.type === 'fleet') {
-          this.fleet = msg.data;
+          this.updateFleet(msg.data);
           if (!msg.data.some((h) => h.id === this.hostId)) {
             this.setHost('local');
           }
@@ -294,7 +410,7 @@ class LumenStore {
             this.appendLiveTail(snap);
           }
         } else if (msg.type === 'alert') {
-          this.alertEvents = [msg.data, ...this.alertEvents].slice(0, 50);
+          this.fetchAlerts();
         }
       } catch {}
     };
@@ -448,7 +564,7 @@ class LumenStore {
       if (!r.ok) return;
       const j = await r.json();
       this.version = j.version ?? this.version;
-      this.fleet = j.hosts ?? [];
+      this.updateFleet(j.hosts ?? []);
     } catch {}
   }
 
@@ -505,14 +621,21 @@ class LumenStore {
   }
 
   async fetchAlerts() {
+    const epoch = ++this.alertsRequest;
     try {
       const r = await fetch('/api/v1/alerts');
-      if (r.ok) {
-        const j = await r.json();
-        this.alertRules = j.rules ?? [];
-        this.alertEvents = j.events ?? [];
-      }
-    } catch {}
+      if (!r.ok) throw new Error();
+      const j = await r.json();
+      if (epoch !== this.alertsRequest) return;
+      this.alertRules = j.rules ?? [];
+      this.monitorProfiles = j.profiles ?? [];
+      this.alertEvents = j.events ?? [];
+      this.journalStatus = j.journal ?? {};
+      this.activeAlerts = j.active ?? [];
+      this.alertError = false;
+    } catch {
+      if (epoch === this.alertsRequest) this.alertError = true;
+    }
   }
 
   async containerAction(id: string, action: 'start' | 'stop' | 'restart', hostId = this.hostId) {

@@ -8,6 +8,8 @@ lumen-core.workspace = true
 lumen-collector.workspace = true
 
 anyhow.workspace = true
+base64 = "0.22"
+ring = "0.17"
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -28,4 +30,4 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography"] }

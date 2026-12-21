@@ -5,6 +5,30 @@ use std::collections::BTreeMap;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Structured diagnostics only. Remote command output never goes to the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionSource {
+    System,
+    Partial,
+    Temperature,
+    Processes,
+    Mounts,
+    Disks,
+    DiskIo,
+    Network,
+    Ports,
+    Docker,
+    Gpu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "source", rename_all = "snake_case")]
+pub enum CollectionIssue {
+    Timeout(CollectionSource),
+    Failed(CollectionSource),
+}
+
 /// Full point-in-time telemetry snapshot for a single host (local hub or remote).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostSnapshot {
@@ -18,7 +42,13 @@ pub struct HostSnapshot {
     #[serde(default)]
     pub machine_model: Option<String>,
     pub uptime_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_read_only: Option<bool>,
     pub at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_issues: Vec<CollectionIssue>,
     pub cpu: CpuSnapshot,
     pub memory: MemorySnapshot,
     #[serde(default)]
@@ -504,6 +534,8 @@ pub struct HostSummary {
     pub os_family: String,
     pub os_name: String,
     pub last_seen_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_issues: Vec<CollectionIssue>,
     pub cpu_pct: Option<f32>,
     pub mem_pct: Option<f32>,
     pub gpu_count: u32,
@@ -575,6 +607,8 @@ pub struct AlertRule {
     pub metric: String,
     pub threshold: f32,
     pub duration_s: u32,
+    pub severity: String,
+    #[serde(skip_serializing)]
     pub webhook_url: Option<String>,
     pub enabled: bool,
 }
@@ -582,8 +616,13 @@ pub struct AlertRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertEvent {
     pub id: i64,
+    /// An observation such as a boot or an OOM, with no pending resolution.
+    #[serde(default)]
+    pub one_shot: bool,
     pub rule_id: String,
     pub rule_name: String,
+    pub subject: String,
+    pub started_at: i64,
     pub host_id: String,
     pub severity: String,
     pub value: f32,
@@ -608,11 +647,7 @@ pub enum StreamEvent {
 
 impl HostSnapshot {
     pub fn to_metric_point(&self) -> MetricPoint {
-        let gpu_util_max = self
-            .gpus
-            .iter()
-            .filter_map(|g| g.util_pct)
-            .reduce(f32::max);
+        let gpu_util_max = self.gpus.iter().filter_map(|g| g.util_pct).reduce(f32::max);
         let gpu_temp_max = self.gpus.iter().filter_map(|g| g.temp_c).reduce(f32::max);
         let (vram_used_mb, vram_total_mb) = if self.gpus.is_empty() {
             (None, None)
@@ -720,6 +755,7 @@ impl HostSnapshot {
             os_family: self.os_family.clone(),
             os_name: self.os_name.clone(),
             last_seen_ms: self.at_ms,
+            collection_issues: self.collection_issues.clone(),
             cpu_pct: Some(self.cpu.usage_pct),
             mem_pct: Some(self.memory.used_pct),
             gpu_count: self.gpus.len() as u32,
@@ -789,8 +825,10 @@ pub fn is_virtual_mount(mount: &str, device: &str, fs_type: &str) -> bool {
         return true;
     }
     let dev = device.to_ascii_lowercase();
-    matches!(dev.as_str(), "tmpfs" | "udev" | "devtmpfs" | "efivarfs" | "none" | "shm")
-        || dev.starts_with("loop")
+    matches!(
+        dev.as_str(),
+        "tmpfs" | "udev" | "devtmpfs" | "efivarfs" | "none" | "shm"
+    ) || dev.starts_with("loop")
         || dev.starts_with("/dev/loop")
 }
 
@@ -802,11 +840,23 @@ mod tests {
     fn virtual_mount_filter_keeps_real_disks_and_hides_pseudo_fs() {
         assert!(is_virtual_mount("/run", "tmpfs", "tmpfs"));
         assert!(is_virtual_mount("/dev/shm", "tmpfs", "tmpfs"));
-        assert!(is_virtual_mount("/sys/firmware/efi/efivars", "efivarfs", "efivarfs"));
+        assert!(is_virtual_mount(
+            "/sys/firmware/efi/efivars",
+            "efivarfs",
+            "efivarfs"
+        ));
         assert!(is_virtual_mount("/run/user/1000", "tmpfs", "tmpfs"));
         assert!(!is_virtual_mount("/", "/dev/nvme0n1p2", "ext4"));
-        assert!(!is_virtual_mount("/home/zr/data8t_ssd", "/dev/sda1", "ext4"));
-        assert!(!is_virtual_mount("/mnt/0E9FEC7E3734C499", "/dev/md0", "ntfs3"));
+        assert!(!is_virtual_mount(
+            "/home/zr/data8t_ssd",
+            "/dev/sda1",
+            "ext4"
+        ));
+        assert!(!is_virtual_mount(
+            "/mnt/0E9FEC7E3734C499",
+            "/dev/md0",
+            "ntfs3"
+        ));
     }
 
     #[test]
@@ -820,7 +870,10 @@ mod tests {
             kernel: Some("6.8.0".into()),
             machine_model: None,
             uptime_s: 3600,
+            boot_id: None,
+            root_read_only: None,
             at_ms: 1_700_000_000_000,
+            collection_issues: vec![],
             cpu: CpuSnapshot {
                 usage_pct: 42.5,
                 cores: 16,

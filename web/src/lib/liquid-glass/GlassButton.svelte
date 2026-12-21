@@ -3,10 +3,14 @@
   import { reactHost } from './reactHost';
   import { GlassButton } from './upstream/glass-button';
 
-  let { label, onclick, plus = false }: {
+  let { label, accessibleLabel, onclick, plus = false, disabled = false, type = 'button', tone = 'clear' }: {
     label: string;
-    onclick: (button: HTMLElement) => void;
+    accessibleLabel?: string;
+    onclick?: (button: HTMLElement) => void;
     plus?: boolean;
+    disabled?: boolean;
+    type?: 'button' | 'submit';
+    tone?: 'clear' | 'accent' | 'danger';
   } = $props();
 
   const plusIcon = createElement('svg', {
@@ -15,9 +19,12 @@
   }, createElement('path', { d: 'M12 5v14M5 12h14' }));
 
   let button = $derived(createElement(GlassButton, {
-    'aria-label': label,
-    size: 'sm', material: 'clear', icon: plus ? plusIcon : undefined,
-    iconPosition: 'start', onClick: (event) => onclick(event.currentTarget),
+    'aria-label': accessibleLabel ?? label,
+    size: 'sm', type, disabled,
+    material: tone === 'clear' ? 'clear' : 'tinted',
+    className: tone === 'clear' ? '' : tone === 'accent' ? 'bg-[var(--accent)] text-white' : 'bg-[var(--crit)] text-white',
+    icon: plus ? plusIcon : undefined,
+    iconPosition: 'start', onClick: (event) => onclick?.(event.currentTarget),
   }, label));
 </script>
 
