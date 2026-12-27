@@ -86,7 +86,7 @@
             <GlassFilter label={tr('搜索主机','Search hosts')} bind:value={filter} />
           </div>
           <div class="flex items-center gap-2 fleet-buttons">
-            <GlassButton label={tr('导入 SSH','Import SSH')} onclick={button=>store.openAddHost('config',button)} />
+            <GlassButton label={store.sshAutoSync ? tr('SSH 自动同步','SSH auto-sync') : tr('导入 SSH','Import SSH')} onclick={button=>store.openAddHost('config',button)} />
             <GlassButton plus label={i18n.t('hosts.add_btn')} onclick={button=>store.openAddHost('ssh',button)} />
           </div>
         </div>
@@ -98,12 +98,12 @@
         </div>
         {#each hosts as h (h.id)}
           {@const fb=feedback[h.id]}
-          {@const warning=h.online && i18n.collectionIssues(h.collection_issues)}
+          {@const warning=h.online && i18n.collectionIssues(h.collection_issues,h.gpu_fallback_kind)}
           <div class="fleet-row monitor-row">
             <div class="min-w-0">
               <div class="monitor-line">
                 <button class="monitor-link truncate" onclick={()=>inspect(h.id)}>{host(h.id)}</button>
-                <span class="tag tag-neutral uppercase">{h.mode}</span>
+                <span class="tag tag-neutral uppercase">{store.syncedIds.includes(h.id) ? tr('SSH 同步','SSH sync') : h.mode}</span>
               </div>
               <p class="monitor-note truncate" title={records[h.id]?.address??h.os_name}>{h.os_name}</p>
             </div>
@@ -134,7 +134,7 @@
                   <span>{tr('测试','Test')}</span>
                 </button>
               {/if}
-              {#if h.id!=='local'}
+              {#if h.id!=='local' && !store.syncedIds.includes(h.id)}
                 <button class="icon-control" title={i18n.t('common.delete')+' '+h.name} onclick={()=>removing=h.id}><Trash2 size={15}/></button>
               {/if}
             </div>

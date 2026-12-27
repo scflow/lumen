@@ -3,6 +3,9 @@
   import NotificationIcon from '../components/NotificationIcon.svelte';
   import { i18n } from '../i18n.svelte';
   import { store, ZOOM_STEPS } from '../store.svelte';
+  import { KeyRound } from 'lucide-svelte';
+  import { session } from '../session.svelte';
+  import Credentials from '../components/Credentials.svelte';
   import UpdateDialog from '../components/UpdateDialog.svelte';
   import ProfilePicker from '../monitor/ProfilePicker.svelte';
   import PreferenceMenu from '../monitor/PreferenceMenu.svelte';
@@ -23,6 +26,8 @@
   const section=$derived(store.settingsSection);
   const defaults=$derived(store.alertRules.filter(r=>r.host_id==='*'));
   const enabled=$derived(defaults.filter(r=>r.enabled).length);
+  let changing = $state(false);
+  let updated = $state(false);
 </script>
 
 <div class="monitor preferences">
@@ -32,6 +37,24 @@
       <button class="btn-ghost" onclick={() => store.fetchAlerts()}>{tr('重试', 'Retry')}</button>
     </div>
   {:else if section==='general'}
+      {#if session.current?.enabled}
+        <section class="card">
+          <div class="preference">
+            <span class="label"><KeyRound size={16}/>admin</span>
+            <button class="btn-ghost" aria-expanded={changing} onclick={() => { changing = !changing; updated = false; }}>
+              {changing ? tr('取消','Cancel') : tr('修改密码','Change password')}
+            </button>
+          </div>
+          {#if changing}
+            <div class="max-w-sm px-[var(--panel-inset)] pb-5">
+              <p class="monitor-note mb-3">{tr('修改后，其他设备需要重新登录。','Other devices will need to sign in again.')}</p>
+              <Credentials mode="password" onChanged={() => { changing = false; updated = true; }} />
+            </div>
+          {:else if updated}
+            <p role="status" class="px-[var(--panel-inset)] pb-4 text-[var(--ok)]">{tr('密码已修改。','Your password has been changed.')}</p>
+          {/if}
+        </section>
+      {/if}
       <section class="card">
         <header class="card-header">
           <div class="monitor-line">

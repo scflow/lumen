@@ -134,7 +134,9 @@ fn call_tool(state: &AppState, params: &Value) -> Result<Value, (i32, String)> {
             None => return Err((-32004, format!("Host '{host_id}' has no telemetry yet"))),
         },
         "get_gpu_status" => match state.ring.latest(host_id) {
-            Some(snap) => json!({ "host_id": host_id, "gpus": snap.gpus }),
+            Some(snap) => json!({
+                "host_id": host_id, "gpus": snap.gpus, "gpu_fallback": snap.gpu_fallback,
+            }),
             None => return Err((-32004, format!("Host '{host_id}' not found"))),
         },
         "get_containers" => match state.ring.latest(host_id) {

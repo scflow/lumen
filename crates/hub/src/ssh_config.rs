@@ -37,21 +37,17 @@ struct RawBlock {
 pub fn resolve_ssh_config_path() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("LUMEN_SSH_CONFIG") {
         let p = PathBuf::from(explicit.trim());
-        if p.exists() {
-            return Some(p);
-        }
+        return p.is_file().then_some(p);
     }
     if let Ok(ssh_dir) = std::env::var("SSH_DIR") {
         let p = PathBuf::from(ssh_dir.trim()).join("config");
-        if p.exists() {
-            return Some(p);
-        }
+        return p.is_file().then_some(p);
     }
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .ok()?;
     let p = PathBuf::from(home).join(".ssh").join("config");
-    p.exists().then_some(p)
+    p.is_file().then_some(p)
 }
 
 pub fn discover_ssh_config(existing: &[HostRecord]) -> SshConfigDiscovery {
@@ -61,12 +57,15 @@ pub fn discover_ssh_config(existing: &[HostRecord]) -> SshConfigDiscovery {
             entries: Vec::new(),
         };
     };
+    discover_at(&path, existing)
+}
 
+pub(crate) fn discover_at(path: &Path, existing: &[HostRecord]) -> SshConfigDiscovery {
     let mut visited = HashSet::new();
     let mut order = Vec::new();
     let mut blocks: HashMap<String, RawBlock> = HashMap::new();
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    parse_file(&path, base_dir, &mut visited, &mut order, &mut blocks);
+    parse_file(path, base_dir, &mut visited, &mut order, &mut blocks);
 
     let existing_keys: HashSet<String> = existing
         .iter()
@@ -74,6 +73,12 @@ pub fn discover_ssh_config(existing: &[HostRecord]) -> SshConfigDiscovery {
             let mut v = vec![h.id.to_ascii_lowercase(), h.name.to_ascii_lowercase()];
             if let Some(a) = &h.address {
                 v.push(a.to_ascii_lowercase());
+                if h.mode == lumen_core::HostMode::Ssh {
+                    if let Ok(target) = crate::ssh_poller::parse_ssh_target(a) {
+                        let host = target.destination.rsplit('@').next().unwrap_or_default();
+                        v.push(host.to_ascii_lowercase());
+                    }
+                }
             }
             v
         })
@@ -85,7 +90,13 @@ pub fn discover_ssh_config(existing: &[HostRecord]) -> SshConfigDiscovery {
         .map(|b| {
             let lower_alias = b.alias.to_ascii_lowercase();
             let lower_host = b.hostname.as_deref().unwrap_or("").to_ascii_lowercase();
-            let skip_reason = classify_skip(&lower_alias, &lower_host);
+            let skip_reason = classify_skip(&lower_alias, &lower_host).or_else(|| {
+                if crate::ssh_sync::enabled() {
+                    crate::ssh_sync::skip_reason(&b.alias, b.user.as_deref())
+                } else {
+                    None
+                }
+            });
             let already_added = existing_keys.contains(&lower_alias)
                 || (!lower_host.is_empty() && existing_keys.contains(&lower_host));
 
@@ -109,6 +120,14 @@ pub fn discover_ssh_config(existing: &[HostRecord]) -> SshConfigDiscovery {
 }
 
 fn classify_skip(alias_lower: &str, hostname_lower: &str) -> Option<String> {
+    if alias_lower.starts_with('-') || crate::ssh_poller::parse_ssh_target(alias_lower).is_err() {
+        return Some("Invalid SSH alias".into());
+    }
+    if [alias_lower, hostname_lower].iter().any(|s| {
+        s.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    }) {
+        return Some("Local address".into());
+    }
     for &dom in IGNORED_DOMAINS {
         if alias_lower == dom
             || hostname_lower == dom

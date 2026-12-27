@@ -49,6 +49,8 @@ pub struct HostSnapshot {
     pub at_ms: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collection_issues: Vec<CollectionIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temperatures: Vec<TemperatureSensor>,
     pub cpu: CpuSnapshot,
     pub memory: MemorySnapshot,
     #[serde(default)]
@@ -59,8 +61,25 @@ pub struct HostSnapshot {
     pub disk_io: DiskIoSnapshot,
     pub network: NetworkSnapshot,
     pub gpus: Vec<GpuDevice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_fallback: Option<GpuFallback>,
+    /// Only attached on a hardware scan. Older agents omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareScan>,
     pub docker: DockerSnapshot,
     pub ai_servers: Vec<AiServerStatus>,
+}
+
+/// Sensor IDs are scoped to a host and independent of hwmon enumeration.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TemperatureSensor {
+    pub id: String,
+    pub source: String,
+    pub celsius: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_c: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -249,6 +268,58 @@ pub struct ListeningPort {
     pub pid: Option<u32>,
 }
 
+pub const HARDWARE_INTERVAL_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareKind {
+    Gpu,
+    Network,
+    Disk,
+    Controller,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HardwareDevice {
+    pub id: String,
+    pub name: String,
+    pub fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HardwareScan {
+    pub system: BTreeMap<String, String>,
+    /// Absent groups were unreadable. Only a complete group can confirm a removal.
+    pub groups: BTreeMap<HardwareKind, Vec<HardwareDevice>>,
+}
+
+/// Kernel inventory is separate from telemetry. A device minor is not an NVML
+/// index, and discovering a device says nothing about its workload or health.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuIdentity {
+    pub name: String,
+    pub pci_bus_id: String,
+    pub uuid: Option<String>,
+    pub minor: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuFallbackKind {
+    DriverMismatch,
+    NvmlUnavailable,
+    MatchedNvml,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuFallback {
+    pub kind: GpuFallbackKind,
+    pub kernel_version: Option<String>,
+    pub library_version: Option<String>,
+    pub devices: Vec<GpuIdentity>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuDevice {
     pub index: u32,
@@ -271,6 +342,8 @@ pub struct GpuDevice {
     pub vram_used_mb: f32,
     pub vram_total_mb: f32,
     pub temp_c: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_temp_c: Option<f32>,
     pub power_w: Option<f32>,
     pub power_limit_w: Option<f32>,
     pub fan_pct: Option<u32>,
@@ -437,6 +510,8 @@ pub struct GpuPoint {
     pub clock_mhz: Option<u32>,
     #[serde(default)]
     pub throttled: bool,
+    #[serde(default)]
+    pub thermal: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -539,6 +614,8 @@ pub struct HostSummary {
     pub cpu_pct: Option<f32>,
     pub mem_pct: Option<f32>,
     pub gpu_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_fallback_kind: Option<GpuFallbackKind>,
     pub gpu_util_max: Option<f32>,
     pub vram_used_mb: Option<f32>,
     pub vram_total_mb: Option<f32>,
@@ -646,6 +723,22 @@ pub enum StreamEvent {
 }
 
 impl HostSnapshot {
+    pub fn set_gpu_fallback(&mut self, fallback: GpuFallback) {
+        if fallback.kind != GpuFallbackKind::MatchedNvml
+            && !self.collection_issues.iter().any(|issue| {
+                matches!(
+                    issue,
+                    CollectionIssue::Timeout(CollectionSource::Gpu)
+                        | CollectionIssue::Failed(CollectionSource::Gpu)
+                )
+            })
+        {
+            self.collection_issues
+                .push(CollectionIssue::Failed(CollectionSource::Gpu));
+        }
+        self.gpu_fallback = Some(fallback);
+    }
+
     pub fn to_metric_point(&self) -> MetricPoint {
         let gpu_util_max = self.gpus.iter().filter_map(|g| g.util_pct).reduce(f32::max);
         let gpu_temp_max = self.gpus.iter().filter_map(|g| g.temp_c).reduce(f32::max);
@@ -718,6 +811,7 @@ impl HostSnapshot {
                 fan_pct: g.fan_pct,
                 clock_mhz: g.clock_mhz,
                 throttled: !g.throttle_reasons.is_empty(),
+                thermal: g.throttle_reasons.iter().any(|r| matches!(r.as_str(), "sw_thermal" | "hw_thermal")),
             })
             .collect()
     }
@@ -747,6 +841,10 @@ impl HostSnapshot {
 
     pub fn to_summary(&self, name: &str, mode: HostMode, online: bool) -> HostSummary {
         let pt = self.to_metric_point();
+        let gpu_count =
+            self.gpus
+                .len()
+                .max(self.gpu_fallback.as_ref().map_or(0, |f| f.devices.len())) as u32;
         HostSummary {
             id: self.host_id.clone(),
             name: name.to_string(),
@@ -758,7 +856,8 @@ impl HostSnapshot {
             collection_issues: self.collection_issues.clone(),
             cpu_pct: Some(self.cpu.usage_pct),
             mem_pct: Some(self.memory.used_pct),
-            gpu_count: self.gpus.len() as u32,
+            gpu_count,
+            gpu_fallback_kind: self.gpu_fallback.as_ref().map(|f| f.kind),
             gpu_util_max: pt.gpu_util_max,
             vram_used_mb: pt.vram_used_mb,
             vram_total_mb: pt.vram_total_mb,
@@ -773,7 +872,7 @@ impl HostSnapshot {
             containers_running: self.docker.running,
             containers_total: self.docker.running + self.docker.stopped,
             capabilities: HostCapabilities {
-                gpu: !self.gpus.is_empty(),
+                gpu: gpu_count > 0,
                 docker: self.docker.available,
                 disk_io: self.disk_io.available || self.disk_io.warming_up,
                 ai: !self.ai_servers.is_empty(),
@@ -874,6 +973,9 @@ mod tests {
             root_read_only: None,
             at_ms: 1_700_000_000_000,
             collection_issues: vec![],
+            temperatures: vec![],
+            gpu_fallback: None,
+            hardware: None,
             cpu: CpuSnapshot {
                 usage_pct: 42.5,
                 cores: 16,
@@ -926,6 +1028,7 @@ mod tests {
                     vram_used_mb: 12000.0,
                     vram_total_mb: 24576.0,
                     temp_c: Some(61.0),
+                    memory_temp_c: None,
                     power_w: Some(150.0),
                     power_limit_w: Some(350.0),
                     fan_pct: Some(40),
@@ -951,6 +1054,7 @@ mod tests {
                     vram_used_mb: 18000.0,
                     vram_total_mb: 24576.0,
                     temp_c: Some(72.0),
+                    memory_temp_c: None,
                     power_w: Some(280.0),
                     power_limit_w: Some(350.0),
                     fan_pct: Some(65),

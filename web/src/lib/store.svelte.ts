@@ -1,4 +1,5 @@
 import { isTauri } from '@tauri-apps/api/core';
+import { refreshSession, session } from './session.svelte';
 import { version } from '../../package.json';
 import { gpuServiceLabel } from './format';
 import type {
@@ -22,6 +23,8 @@ const VALID_TABS: TabId[] = [
   'diskio',
   'network',
   'gpu',
+  'temperature',
+  'hardware',
   'containers',
   'hosts',
   'settings',
@@ -48,6 +51,8 @@ class LumenStore {
 
   fleet = $state<HostSummary[]>([]);
   hostRecords = $state<HostRecord[]>([]);
+  sshAutoSync = $state(false);
+  syncedIds = $state<string[]>([]);
   snapshots = $state<Record<string, HostSnapshot>>({});
   history = $state<HistoryResponse | null>(null);
   historyLoading = $state<boolean>(false);
@@ -274,6 +279,7 @@ class LumenStore {
     } else if (tab === 'gpu') {
       this.fetchAiConfigs();
     }
+    if (tab !== 'temperature' && !this.history && !this.historyLoading) this.fetchHistory();
   }
 
   setHost(id: string) {
@@ -399,6 +405,10 @@ class LumenStore {
           | { type: 'alert'; data: AlertEvent };
 
         if (msg.type === 'fleet') {
+          if (msg.data.length !== this.fleet.length ||
+              msg.data.some(h => !this.fleet.some(prev => prev.id === h.id && prev.name === h.name))) {
+            void this.fetchHostRecords();
+          }
           this.updateFleet(msg.data);
           if (!msg.data.some((h) => h.id === this.hostId)) {
             this.setHost('local');
@@ -416,6 +426,7 @@ class LumenStore {
     };
 
     es.onerror = () => {
+      if (session.current?.enabled) void refreshSession();
       this.connected = false;
       es.close();
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
@@ -574,6 +585,8 @@ class LumenStore {
       if (!r.ok) return;
       const j = await r.json();
       this.hostRecords = j.hosts ?? [];
+      this.sshAutoSync = j.ssh_auto_sync ?? false;
+      this.syncedIds = j.synced_ids ?? [];
     } catch {}
   }
 
@@ -588,6 +601,11 @@ class LumenStore {
 
   async fetchHistory(silent = false) {
     this.histAbort?.abort();
+    if (this.tab === 'temperature') {
+      this.history = null;
+      this.historyLoading = false;
+      return;
+    }
     const ctrl = new AbortController();
     this.histAbort = ctrl;
     const reqHost = this.hostId;

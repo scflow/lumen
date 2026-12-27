@@ -5,7 +5,10 @@ pub mod disk_io;
 pub mod disk_scan;
 pub mod docker;
 pub mod gpu;
+mod hardware;
+pub use hardware::LINUX_HARDWARE;
 pub mod system;
+pub mod temperatures;
 
 use lumen_core::{AiServerConfig, HostSnapshot};
 use std::sync::Mutex;
@@ -14,6 +17,7 @@ pub struct LocalCollector {
     host_id: String,
     sys: Mutex<system::SystemCollector>,
     gpu: Mutex<gpu::GpuCollector>,
+    hardware: Mutex<hardware::Scanner>,
     docker: docker::DockerCollector,
     ai: ai::AiProbePool,
 }
@@ -24,6 +28,7 @@ impl LocalCollector {
             host_id: host_id.into(),
             sys: Mutex::new(system::SystemCollector::new(host_root)),
             gpu: Mutex::new(gpu::GpuCollector::new()),
+            hardware: Mutex::default(),
             docker: docker::DockerCollector::new(),
             ai: ai::AiProbePool::new(),
         }
@@ -34,18 +39,25 @@ impl LocalCollector {
     }
 
     pub async fn collect(&self, ai_configs: &[AiServerConfig]) -> HostSnapshot {
+        let hardware = self.hardware.lock().expect("hardware scanner poisoned").poll();
         let sys_part = {
             let mut s = self.sys.lock().expect("sys collector poisoned");
             s.collect()
         };
 
-        let mut gpus = {
+        let (mut gpus, gpu_fallback) = {
             let mut g = self.gpu.lock().expect("gpu collector poisoned");
-            g.collect(&sys_part.pid_info)
+            (g.collect(&sys_part.pid_info), g.fallback())
         };
 
-        let (docker, ai_servers) =
-            tokio::join!(self.docker.collect(), self.ai.probe_all(ai_configs),);
+        #[cfg(target_os = "linux")]
+        let (docker, ai_servers, temperatures) = tokio::join!(
+            self.docker.collect(), self.ai.probe_all(ai_configs), temperatures::local()
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (docker, ai_servers) = tokio::join!(self.docker.collect(), self.ai.probe_all(ai_configs));
+        #[cfg(not(target_os = "linux"))]
+        let temperatures = Vec::new();
 
         // Resolve 12-char container IDs on GPU processes to human-readable container names
         if !docker.items.is_empty() && !gpus.is_empty() {
@@ -65,7 +77,7 @@ impl LocalCollector {
             }
         }
 
-        HostSnapshot {
+        let mut snapshot = HostSnapshot {
             host_id: self.host_id.clone(),
             hostname: sys_part.hostname,
             os_name: sys_part.os_name,
@@ -78,6 +90,7 @@ impl LocalCollector {
             root_read_only: linux_root_read_only(),
             at_ms: chrono::Utc::now().timestamp_millis(),
             collection_issues: vec![],
+            temperatures,
             cpu: sys_part.cpu,
             memory: sys_part.memory,
             processes: sys_part.processes,
@@ -86,9 +99,18 @@ impl LocalCollector {
             disk_io: sys_part.disk_io,
             network: sys_part.network,
             gpus,
+            gpu_fallback: None,
+            hardware,
             docker,
             ai_servers,
+        };
+        if !snapshot.temperatures.is_empty() {
+            snapshot.cpu.temp_c = temperatures::cpu_max(&snapshot.temperatures);
         }
+        if let Some(fallback) = gpu_fallback {
+            snapshot.set_gpu_fallback(fallback);
+        }
+        snapshot
     }
 }
 

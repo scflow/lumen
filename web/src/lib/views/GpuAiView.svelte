@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Activity, ChevronRight, Cpu, Eye, EyeOff, MemoryStick, Thermometer, Zap } from 'lucide-svelte';
   import GpuDetailDrawer from '../components/GpuDetailDrawer.svelte';
+  import GpuFallbackPanel from '../components/GpuFallbackPanel.svelte';
   import MiniMetricSpark from '../components/MiniMetricSpark.svelte';
   import StackedAreaChart from '../components/StackedAreaChart.svelte';
   import SyncChart from '../components/SyncChart.svelte';
@@ -304,7 +305,11 @@
 </script>
 
 <div class="view-stack">
-  {#if !snap || !overview}
+  {#if snap?.gpu_fallback && !overview}
+    {#key snap.host_id}
+      <GpuFallbackPanel fallback={snap.gpu_fallback} detailed />
+    {/key}
+  {:else if !snap || !overview}
     <div class="card flex min-h-56 flex-col items-center justify-center gap-3 p-6 text-center text-[var(--ink-muted)]">
       <Cpu size={32} strokeWidth={1.4} />
       {i18n.t(!snap ? 'common.collecting' : snap.collection_issues?.some(i => i.source === 'gpu' || i.source === 'partial') ? 'probe.empty' : 'overview.no_gpu')}
@@ -314,7 +319,12 @@
       <div class="card-header">
         <h2 class="min-w-0 [overflow-wrap:anywhere]">{overview.modelLabel}</h2>
         <div class="num flex flex-wrap items-center gap-4 text-xs text-[var(--ink-muted)]">
-          {#if overview.driver}<span>NVML {overview.driver}</span>{/if}
+          {#if snap.gpu_fallback?.kind === 'matched_nvml'}
+            <span class="tag tag-warn">{i18n.t('gpu.compatible')} {overview.driver ?? ''}</span>
+            {#if snap.gpu_fallback.library_version}
+              <span>{i18n.t('gpu.default_nvml')} {snap.gpu_fallback.library_version}</span>
+            {/if}
+          {:else if overview.driver}<span>NVML {overview.driver}</span>{/if}
           {#if overview.pcie}<span>PCIe {overview.pcie}</span>{/if}
         </div>
       </div>

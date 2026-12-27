@@ -1,4 +1,4 @@
-import type { CollectionIssue } from './types';
+import type { CollectionIssue, GpuFallback } from './types';
 
 export type Lang = 'zh' | 'en';
 
@@ -10,6 +10,8 @@ const dict = {
     'nav.diskio': '磁盘 I/O',
     'nav.network': '网络与端口',
     'nav.gpu': '显卡',
+    'nav.temperature': '温度',
+    'nav.hardware': '硬件与驱动',
     'nav.containers': '容器',
     'nav.hosts': '主机与告警',
     'sidebar.views': '视图',
@@ -72,6 +74,19 @@ const dict = {
     'probe.ports': '监听端口',
     'probe.docker': 'Docker',
     'probe.gpu': 'GPU',
+    'gpu.mismatch': 'NVIDIA 内核驱动与 NVML 版本不匹配',
+    'gpu.compatible': '兼容 NVML 采集',
+    'gpu.degraded': '驱动版本不匹配，正在使用兼容 NVML 继续监控',
+    'gpu.inventory': '内核设备清单',
+    'gpu.no_telemetry': '暂时无法获取实时指标，设备清单仅表示内核仍能识别这些显卡。',
+    'gpu.no_inventory': '暂时无法读取设备清单，无法确认显卡状态。',
+    'gpu.kernel': '内核驱动',
+    'gpu.default_nvml': '默认 NVML',
+    'gpu.cuda_query': '查询 CUDA 显存',
+    'gpu.cuda_note': '单次查询会在可见的 GPU 上短暂创建 CUDA 上下文并占用少量显存。结果不计入历史和告警。',
+    'gpu.cuda_unavailable': 'CUDA 未返回可用的显存数据。',
+    'gpu.cuda_free': 'CUDA 剩余 / 总量',
+    'gpu.cuda_at': '单次查询时间',
     'probe.timeout': '采集超时',
     'probe.failed': '采集失败',
     'probe.retry': '将自动重试',
@@ -151,6 +166,9 @@ const dict = {
     'hosts.testing': '测试中…',
     'hosts.modal_title': '添加远端主机',
     'hosts.mode_config': 'SSH Config 导入',
+    'hosts.sync': 'SSH 自动同步',
+    'hosts.sync_pending': '等待同步',
+    'hosts.sync_tip': '在服务账号的 SSH 配置中增删主机别名，列表会自动更新。请先用该账号连接一次，确认主机指纹并设置免密登录。移除别名会停止采集并保留历史数据。',
     'hosts.mode_ssh': 'SSH 手动',
     'hosts.mode_agent': '轻 Agent',
     'hosts.import_btn': '从 SSH Config 导入',
@@ -213,6 +231,8 @@ const dict = {
     'nav.diskio': 'Disk I/O',
     'nav.network': 'Network & Ports',
     'nav.gpu': 'GPUs',
+    'nav.temperature': 'Temperature',
+    'nav.hardware': 'Hardware & drivers',
     'nav.containers': 'Containers',
     'nav.hosts': 'Hosts & Alerts',
     'sidebar.views': 'Views',
@@ -270,6 +290,19 @@ const dict = {
     'probe.ports': 'Listening port',
     'probe.docker': 'Docker',
     'probe.gpu': 'GPU',
+    'gpu.mismatch': 'NVIDIA kernel driver and NVML versions differ',
+    'gpu.compatible': 'Driver-matched NVML',
+    'gpu.degraded': 'Driver version mismatch. Monitoring continues with a compatible NVML library.',
+    'gpu.inventory': 'Kernel device list',
+    'gpu.no_telemetry': 'Live metrics are unavailable. The kernel still lists these GPUs, but their health is unknown.',
+    'gpu.no_inventory': 'The device list is unavailable. GPU status is unknown.',
+    'gpu.kernel': 'Kernel driver',
+    'gpu.default_nvml': 'Default NVML',
+    'gpu.cuda_query': 'Check CUDA memory',
+    'gpu.cuda_note': 'A one-time check briefly creates a CUDA context and uses some memory on each visible GPU. Results are excluded from history and alerts.',
+    'gpu.cuda_unavailable': 'CUDA returned no usable memory readings.',
+    'gpu.cuda_free': 'CUDA free / total',
+    'gpu.cuda_at': 'Checked once at',
     'probe.timeout': 'collection timed out',
     'probe.failed': 'collection failed',
     'probe.retry': 'Will retry automatically',
@@ -349,6 +382,9 @@ const dict = {
     'hosts.testing': 'Testing…',
     'hosts.modal_title': 'Add Remote Host',
     'hosts.mode_config': 'SSH Config Import',
+    'hosts.sync': 'SSH auto-sync',
+    'hosts.sync_pending': 'Pending sync',
+    'hosts.sync_tip': 'Edit aliases in the service account’s SSH config to update the fleet automatically. Connect once as that user to verify the host key and set up key-based login. Removing an alias stops polling and keeps its history.',
     'hosts.mode_ssh': 'Manual SSH',
     'hosts.mode_agent': 'Light Agent',
     'hosts.import_btn': 'Import SSH Config',
@@ -436,12 +472,17 @@ class I18nStore {
     return dict[this.lang][key];
   }
 
-  collectionIssues(issues?: CollectionIssue[]): string {
-    return (issues ?? []).map(({ source, kind }) => {
+  collectionIssues(issues?: CollectionIssue[], fallback?: GpuFallback['kind']): string {
+    const messages = (issues ?? []).map(({ source, kind }) => {
+      if (source === 'gpu' && kind === 'failed' && fallback === 'driver_mismatch') {
+        return this.t('gpu.mismatch');
+      }
       const label = this.t(`probe.${source}`);
       const space = this.lang === 'en' || /[A-Za-z]$/.test(label) ? ' ' : '';
       return label + space + this.t(`probe.${kind}`);
-    }).join(' · ');
+    });
+    if (fallback === 'matched_nvml') messages.unshift(this.t('gpu.degraded'));
+    return messages.join(' · ');
   }
 }
 

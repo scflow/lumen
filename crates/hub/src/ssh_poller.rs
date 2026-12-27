@@ -12,9 +12,9 @@ use futures_util::Stream;
 use lumen_collector::disk_io::DiskIoCollector;
 use lumen_core::{
     CollectionIssue, CollectionSource, ContainerItem, CpuSnapshot, DiskIoSnapshot, DiskScanEntry,
-    DiskScanResult, DockerSnapshot, GpuDevice, HostMode, HostRecord, HostSnapshot, HostTestResult,
-    ListeningPort, MemorySnapshot, MountUsage, NetIface, NetworkSnapshot, PhysicalDisk,
-    ProcessItem, StreamEvent, is_virtual_mount,
+    DiskScanResult, DockerSnapshot, GpuDevice, GpuFallback, HostMode, HostRecord, HostSnapshot,
+    HostTestResult, ListeningPort, MemorySnapshot, MountUsage, NetIface, NetworkSnapshot,
+    PhysicalDisk, ProcessItem, StreamEvent, is_virtual_mount,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -27,6 +27,9 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+mod session;
+use session::Probe;
+
 const DETECT_SCRIPT: &str = r#"
 echo "HOST=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo unknown)"
 echo "ARCH=$(uname -m 2>/dev/null || echo unknown)"
@@ -38,11 +41,11 @@ if [ -r /etc/os-release ]; then
 fi
 command -v ubus >/dev/null 2>&1 && echo "HAS_UBUS=1" || true
 command -v docker >/dev/null 2>&1 && echo "HAS_DOCKER=1" || true
-([ -e /dev/nvidiactl ] || command -v nvidia-smi >/dev/null 2>&1) && echo "HAS_GPU=1" || true
+([ -e /dev/nvidiactl ] || [ -d /proc/driver/nvidia/gpus ] || command -v nvidia-smi >/dev/null 2>&1) && echo "HAS_GPU=1" || true
 exit 0
 "#;
 
-const OPENWRT_PROBE_SCRIPT: &str = r#"#!/bin/sh
+const OPENWRT_PROBE_SCRIPT: &str = concat!(r#"#!/bin/sh
 [ -r /usr/share/libubox/jshn.sh ] || { echo 'missing jshn.sh' >&2; exit 1; }
 board=$(ubus -S -t 3 call system board) || exit 1
 info=$(ubus -S -t 3 call system info) || exit 1
@@ -63,16 +66,14 @@ json_add_string devices "$(ubus -S -t 3 call network.device status 2>/dev/null)"
 json_add_string interfaces "$(ubus -S -t 3 call network.interface dump 2>/dev/null)"
 json_add_string disks "$(df -kPT 2>/dev/null)"
 json_add_string temperature "$(
-  for s in /sys/class/thermal/thermal_zone*/temp; do
-    if [ -r "$s" ]; then cat "$s"; break; fi
-  done
+"#, include_str!("../../collector/src/temperatures.sh"), r#"
 )"
 json_dump
-"#;
+"#);
 
 /// Single-roundtrip Linux probe: uses Python3 ctypes -> `libnvidia-ml.so.1` direct NVML C API
 /// whenever available (avoiding `nvidia-smi` fork!), falling back cleanly only when needed.
-const LINUX_PROBE_SCRIPT: &str = r#"#!/bin/sh
+const LINUX_PROBE_SCRIPT: &str = concat!(r#"#!/bin/sh
 echo "===META==="
 hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null
 uname -m 2>/dev/null
@@ -140,18 +141,7 @@ probe NET 2 cat /proc/net/dev
 
 echo "===TEMP==="
 probe TEMP 2 sh -s <<'TEMP'
-for hw in /sys/class/hwmon/hwmon*; do
-  n=$(cat "$hw/name" 2>/dev/null)
-  case "$n" in
-    coretemp|k10temp|zenpower|acpitz|cpu_thermal)
-      for t in "$hw"/temp*_input; do
-        if [ -r "$t" ]; then cat "$t"; break 2; fi
-      done ;;
-  esac
-done
-for s in /sys/class/thermal/thermal_zone*/temp; do
-  if [ -r "$s" ]; then cat "$s"; break; fi
-done
+"#, include_str!("../../collector/src/temperatures.sh"), r#"
 TEMP
 
 echo "===PROCS==="
@@ -215,185 +205,22 @@ fi
 echo "===GPU_NVML==="
 if [ -e /dev/nvidiactl ] || [ -d /proc/driver/nvidia/gpus ] || [ -e /dev/dxg ] || command -v nvidia-smi >/dev/null 2>&1; then
 probe GPU_NVML 4 python3 - <<'PY'
-import ctypes, json, os
-
-def load_nvml():
-    for name in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
-        try:
-            return ctypes.CDLL(name)
-        except OSError:
-            pass
-    return None
-
-lib = load_nvml()
-if lib is None or lib.nvmlInit_v2() != 0:
-    raise SystemExit(1)
-
-class Mem(ctypes.Structure):
-    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
-
-class Util(ctypes.Structure):
-    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
-
-class ProcV3(ctypes.Structure):
-    _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong),
-                ("gpuInstanceId", ctypes.c_uint), ("computeInstanceId", ctypes.c_uint)]
-
-class ProcV2(ctypes.Structure):
-    _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong)]
-
-def proc_name(pid):
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            parts = [p.decode("utf-8", "replace") for p in f.read().split(b"\0") if p]
-        if parts:
-            cmd = " ".join(parts)
-            return cmd[:120]
-    except Exception:
-        pass
-    try:
-        with open(f"/proc/{pid}/comm", "r") as f:
-            return f.read().strip()
-    except Exception:
-        return f"pid-{pid}"
-
-def proc_elapsed(pid):
-    try:
-        # The command in field 2 can include spaces and closing parentheses.
-        with open(f"/proc/{pid}/stat", "rb") as f:
-            start_ticks = int(f.read().rsplit(b")", 1)[1].split()[19])
-        with open("/proc/uptime") as f:
-            uptime = float(f.read().split()[0])
-        return max(0, int(uptime - start_ticks / os.sysconf("SC_CLK_TCK")))
-    except (OSError, IndexError, ValueError, ZeroDivisionError):
-        return None
-
-def proc_container(pid):
-    try:
-        with open(f"/proc/{pid}/cgroup", "r") as f:
-            txt = f.read()
-        for tok in ("docker-", "/docker/"):
-            idx = txt.find(tok)
-            if idx != -1:
-                rest = txt[idx + len(tok):]
-                cid = rest.split(".")[0].split("/")[0].strip()
-                if len(cid) >= 12:
-                    return cid[:12]
-    except Exception:
-        pass
-    return None
-
-def get_procs(dev, fn_base, kind):
-    out = []
-    for suffix, cls in (("_v3", ProcV3), ("_v2", ProcV2), ("", ProcV2)):
-        fn = getattr(lib, fn_base + suffix, None)
-        if fn is None:
-            continue
-        cnt = ctypes.c_uint(64)
-        arr = (cls * 64)()
-        rc = fn(dev, ctypes.byref(cnt), arr)
-        if rc == 7 and cnt.value > 0:  # INSUFFICIENT_SIZE
-            n = min(cnt.value, 256)
-            arr = (cls * n)()
-            cnt = ctypes.c_uint(n)
-            rc = fn(dev, ctypes.byref(cnt), arr)
-        if rc == 0:
-            for i in range(cnt.value):
-                mem_b = arr[i].usedGpuMemory
-                mb = 0.0 if mem_b == 0xFFFFFFFFFFFFFFFF else round(mem_b / 1048576.0, 1)
-                pid = int(arr[i].pid)
-                out.append({"pid": pid, "name": proc_name(pid), "container": proc_container(pid),
-                            "kind": kind, "used_vram_mb": mb, "elapsed_s": proc_elapsed(pid)})
-            return out
-    return out
-
-def decode_throttle(mask):
-    bits = [(0x0000000000000004, "power_cap"), (0x0000000000000008, "hw_slowdown"),
-            (0x0000000000000020, "sw_thermal"), (0x0000000000000040, "hw_thermal"),
-            (0x0000000000000080, "hw_power_brake")]
-    return [name for bit, name in bits if mask & bit]
-
-drv_buf = ctypes.create_string_buffer(80)
-drv = drv_buf.value.decode() if lib.nvmlSystemGetDriverVersion(drv_buf, 80) == 0 else None
-
-count = ctypes.c_uint(0)
-if lib.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
-    lib.nvmlShutdown()
-    raise SystemExit(1)
-
-gpus = []
-for idx in range(count.value):
-    dev = ctypes.c_void_p()
-    if lib.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(dev)) != 0:
-        continue
-    nbuf = ctypes.create_string_buffer(96)
-    name = nbuf.value.decode("utf-8", "replace") if lib.nvmlDeviceGetName(dev, nbuf, 96) == 0 else f"GPU {idx}"
-    ubuf = ctypes.create_string_buffer(96)
-    uuid = ubuf.value.decode("utf-8", "replace") if lib.nvmlDeviceGetUUID(dev, ubuf, 96) == 0 else ""
-
-    pci_buf = ctypes.create_string_buffer(128)
-    pci_bus = pci_buf.raw[:16].split(b"\0", 1)[0].decode("utf-8", "replace") if lib.nvmlDeviceGetPciInfo_v3(dev, pci_buf) == 0 else None
-
-    mem = Mem()
-    v_used, v_tot = (round(mem.used / 1048576.0, 1), round(mem.total / 1048576.0, 1)) if lib.nvmlDeviceGetMemoryInfo(dev, ctypes.byref(mem)) == 0 else (0.0, 0.0)
-
-    ut = Util()
-    g_u, m_u = (float(ut.gpu), float(ut.memory)) if lib.nvmlDeviceGetUtilizationRates(dev, ctypes.byref(ut)) == 0 else (None, None)
-
-    v1, v2 = ctypes.c_uint(0), ctypes.c_uint(0)
-    enc = float(v1.value) if lib.nvmlDeviceGetEncoderUtilization(dev, ctypes.byref(v1), ctypes.byref(v2)) == 0 else None
-    dec = float(v1.value) if lib.nvmlDeviceGetDecoderUtilization(dev, ctypes.byref(v1), ctypes.byref(v2)) == 0 else None
-    temp = float(v1.value) if lib.nvmlDeviceGetTemperature(dev, 0, ctypes.byref(v1)) == 0 else None
-    pwr = round(v1.value / 1000.0, 1) if lib.nvmlDeviceGetPowerUsage(dev, ctypes.byref(v1)) == 0 else None
-    plim = round(v1.value / 1000.0, 1) if lib.nvmlDeviceGetEnforcedPowerLimit(dev, ctypes.byref(v1)) == 0 else None
-    fan = int(v1.value) if lib.nvmlDeviceGetFanSpeed(dev, ctypes.byref(v1)) == 0 else None
-    clk = int(v1.value) if lib.nvmlDeviceGetClockInfo(dev, 0, ctypes.byref(v1)) == 0 else None
-    mclk = int(v1.value) if lib.nvmlDeviceGetClockInfo(dev, 2, ctypes.byref(v1)) == 0 else None
-    maxclk = int(v1.value) if lib.nvmlDeviceGetMaxClockInfo(dev, 0, ctypes.byref(v1)) == 0 else None
-    pgen = int(v1.value) if lib.nvmlDeviceGetCurrPcieLinkGeneration(dev, ctypes.byref(v1)) == 0 else None
-    pwid = int(v1.value) if lib.nvmlDeviceGetCurrPcieLinkWidth(dev, ctypes.byref(v1)) == 0 else None
-
-    ps = ctypes.c_int(0)
-    pstate = f"P{ps.value}" if lib.nvmlDeviceGetPerformanceState(dev, ctypes.byref(ps)) == 0 and 0 <= ps.value <= 15 else None
-
-    thr = ctypes.c_ulonglong(0)
-    throttles = decode_throttle(thr.value) if lib.nvmlDeviceGetCurrentClocksThrottleReasons(dev, ctypes.byref(thr)) == 0 else []
-
-    pmap = {}
-    for p in get_procs(dev, "nvmlDeviceGetComputeRunningProcesses", "compute"):
-        pmap[p["pid"]] = p
-    for p in get_procs(dev, "nvmlDeviceGetGraphicsRunningProcesses", "graphics"):
-        if p["pid"] in pmap:
-            pmap[p["pid"]]["used_vram_mb"] = max(pmap[p["pid"]]["used_vram_mb"], p["used_vram_mb"])
-        elif p["used_vram_mb"] > 0:
-            pmap[p["pid"]] = p
-    procs = sorted(pmap.values(), key=lambda x: -x["used_vram_mb"])
-
-    gpus.append({
-        "index": idx, "name": name, "uuid": uuid, "driver_version": drv,
-        "pci_bus_id": pci_bus, "pcie_gen": pgen, "pcie_width": pwid,
-        "util_pct": g_u, "mem_util_pct": m_u, "encoder_util_pct": enc, "decoder_util_pct": dec,
-        "vram_used_mb": v_used, "vram_total_mb": v_tot, "temp_c": temp,
-        "power_w": pwr, "power_limit_w": plim, "fan_pct": fan,
-        "clock_mhz": clk, "max_clock_mhz": maxclk, "mem_clock_mhz": mclk,
-        "pstate": pstate, "throttle_reasons": throttles, "processes": procs,
-    })
-
-lib.nvmlShutdown()
-print(json.dumps(gpus))
-if len(gpus) < count.value:
-    raise SystemExit(1)
+"#, include_str!("gpu_probe.py"), r#"
 PY
 fi
+# HARDWARE_PROBE
 echo "===END==="
-"#;
+"#);
 
 #[derive(Default)]
 struct PerHostState {
+    session: Option<session::Session>,
+    detected_family: Option<String>,
     disk_io: Option<DiskIoCollector>,
     net_prev: HashMap<String, (u64, u64, Instant)>,
     failures: u32,
     next_try: Option<Instant>,
+    next_hardware: Option<Instant>,
 }
 
 pub struct SshTarget {
@@ -406,7 +233,7 @@ pub fn parse_ssh_target(raw: &str) -> Result<SshTarget> {
     if trimmed.is_empty() {
         return Err(anyhow!("SSH address cannot be empty"));
     }
-    if trimmed
+    if trimmed.starts_with('-') || trimmed
         .chars()
         .any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '$' | '`' | '\n' | '\r'))
     {
@@ -462,6 +289,10 @@ fn spawn_ssh(mut cmd: Command) -> Result<Child> {
 }
 
 fn build_ssh_command(address: &str, ssh_key_path: Option<&str>) -> Result<Command> {
+    ssh_command(address, ssh_key_path, false)
+}
+
+fn ssh_command(address: &str, ssh_key_path: Option<&str>, persistent: bool) -> Result<Command> {
     let target = parse_ssh_target(address)?;
     let mut cmd = Command::new("ssh");
     // Suppress black console window flashes when running inside a Windows GUI app (Lumen.exe)
@@ -472,13 +303,40 @@ fn build_ssh_command(address: &str, ssh_key_path: Option<&str>) -> Result<Comman
     }
     cmd.arg("-o").arg("BatchMode=yes");
     cmd.arg("-o").arg("ConnectTimeout=6");
-    cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+    let sync = crate::ssh_sync::enabled();
+    if sync {
+        // The login user's .ssh is mounted read-only. Only use hosts they
+        // have already trusted, without activating interactive forwarding.
+        for option in [
+            "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ForwardAgent=no",
+            "ForwardX11=no", "ClearAllForwardings=yes", "PermitLocalCommand=no",
+            "RequestTTY=no", "RemoteCommand=none",
+        ] {
+            cmd.arg("-o").arg(option);
+        }
+        if std::env::var_os("LUMEN_SSH_CONFIG").is_some() || std::env::var_os("SSH_DIR").is_some() {
+            if let Some(path) = crate::ssh_config::resolve_ssh_config_path() {
+                cmd.arg("-F").arg(path);
+            }
+        }
+    } else {
+        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+    }
     cmd.arg("-o").arg("ServerAliveInterval=15");
+    if persistent {
+        cmd.arg("-T").arg("-o").arg("ServerAliveCountMax=2");
+    }
     #[cfg(unix)]
     {
         cmd.arg("-o").arg("ControlMaster=auto");
-        cmd.arg("-o").arg("ControlPersist=120s");
-        cmd.arg("-o").arg("ControlPath=/tmp/lumen-ssh-%C");
+        // A long-running shell can itself be the master. Do not fork a second
+        // ssh process just to keep its connection alive in the background.
+        cmd.arg("-o").arg(if persistent { "ControlPersist=no" } else { "ControlPersist=120s" });
+        if sync {
+            cmd.arg("-o").arg(format!("ControlPath=/tmp/lumen-ssh-{:x}-%C", crate::ssh_sync::revision(address)));
+        } else {
+            cmd.arg("-o").arg("ControlPath=/tmp/lumen-ssh-%C");
+        }
     }
     if let Some(port) = target.port {
         cmd.arg("-p").arg(port.to_string());
@@ -486,7 +344,7 @@ fn build_ssh_command(address: &str, ssh_key_path: Option<&str>) -> Result<Comman
     if let Some(key) = ssh_key_path.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("-i").arg(key);
     }
-    cmd.arg(&target.destination);
+    cmd.arg("--").arg(&target.destination);
     Ok(cmd)
 }
 
@@ -561,6 +419,26 @@ async fn run_ssh_into(
     Ok(elapsed_ms)
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct CudaMemory {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+pub(crate) async fn remote_cuda_memory(host: &HostRecord) -> Result<HashMap<String, CudaMemory>> {
+    let (out, _) = run_ssh_script(
+        host.address
+            .as_deref()
+            .ok_or_else(|| anyhow!("Missing SSH address"))?,
+        host.ssh_key_path.as_deref(),
+        "timeout -k 1 12 python3 -",
+        include_str!("cuda_memory.py"),
+        16,
+    )
+    .await?;
+    Ok(serde_json::from_str(&out)?)
+}
+
 pub async fn test_ssh_connection(address: &str, ssh_key_path: Option<&str>) -> HostTestResult {
     test_ssh_connection_timeout(address, ssh_key_path, 8).await
 }
@@ -570,7 +448,11 @@ pub async fn test_ssh_connection_timeout(
     ssh_key_path: Option<&str>,
     timeout_s: u64,
 ) -> HostTestResult {
-    match run_ssh_script(address, ssh_key_path, "sh -s", DETECT_SCRIPT, timeout_s).await {
+    connection_result(run_ssh_script(address, ssh_key_path, "sh -s", DETECT_SCRIPT, timeout_s).await)
+}
+
+fn connection_result(result: Result<(String, u32)>) -> HostTestResult {
+    match result {
         Ok((out, latency_ms)) => {
             let mut kv = HashMap::new();
             for line in out.lines() {
@@ -806,6 +688,7 @@ pub async fn run_ssh_poller(state: Arc<AppState>, period: Duration, cancel: Canc
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let limit = state.ssh_sync.as_ref().map(|_| Arc::new(tokio::sync::Semaphore::new(4)));
 
     loop {
         tokio::select! {
@@ -815,16 +698,47 @@ pub async fn run_ssh_poller(state: Arc<AppState>, period: Duration, cancel: Canc
                 if session_ending() {
                     continue;
                 }
-                let ssh_hosts: Vec<HostRecord> = state
-                    .storage
-                    .list_hosts()
-                    .unwrap_or_default()
+                if let Some(sync) = &state.ssh_sync {
+                    let Ok(manual) = state.storage.list_hosts() else { continue };
+                    let (removed, updated) = sync.refresh(&manual);
+                    if !removed.is_empty() || !updated.is_empty() {
+                        // Cancel queued/in-flight operations before removing the ring.
+                        // An old result must not recreate a retired alias.
+                        for id in removed.iter().chain(updated.iter().map(|host| &host.id)) {
+                            if let Some(task) = running.remove(id) {
+                                task.abort();
+                                let _ = task.await;
+                            }
+                            host_states.lock().unwrap().remove(id);
+                            state.disk_scan_cache.write().unwrap().retain(|(host, _), _| host != id);
+                        }
+                        for id in &removed {
+                            state.ring.remove_host(id);
+                            let _ = state.alerts.clear(None, Some(id));
+                        }
+                        for rec in updated {
+                            state.ring.ensure_host(&rec);
+                        }
+                        let _ = state.events.send(StreamEvent::Fleet(
+                            state.ring.fleet_summaries(Utc::now().timestamp_millis()),
+                        ));
+                    }
+                }
+                let Ok(hosts) = state.list_hosts() else { continue };
+                let ssh_hosts: Vec<HostRecord> = hosts
                     .into_iter()
                     .filter(|h| h.mode == HostMode::Ssh && h.address.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
                     .collect();
 
                 // A slow probe must not delay the next tick for other hosts.
                 running.retain(|_, task| !task.is_finished());
+                let active: HashSet<_> = ssh_hosts.iter().map(|host| host.id.as_str()).collect();
+                for (id, task) in &running {
+                    if !active.contains(id.as_str()) {
+                        task.abort();
+                    }
+                }
+                host_states.lock().unwrap().retain(|id, _| active.contains(id.as_str()));
                 for host in ssh_hosts {
                     if running.contains_key(&host.id) {
                         continue;
@@ -832,9 +746,16 @@ pub async fn run_ssh_poller(state: Arc<AppState>, period: Duration, cancel: Canc
                     let st = state.clone();
                     let hs = host_states.clone();
                     let cancel = cancel.clone();
+                    let limit = limit.clone();
                     running.insert(host.id.clone(), tokio::spawn(async move {
                         // Dropping the poll also drops its kill-on-drop SSH child.
-                        cancel.run_until_cancelled(poll_one_ssh_host(st, hs, host)).await;
+                        cancel.run_until_cancelled(async move {
+                            let _permit = match limit {
+                                Some(limit) => limit.acquire_owned().await.ok(),
+                                None => None,
+                            };
+                            poll_one_ssh_host(st, hs, host).await;
+                        }).await;
                     }));
                 }
             }
@@ -872,15 +793,27 @@ async fn poll_one_ssh_host(
     let Some(address) = host.address.as_deref() else {
         return;
     };
-    let family = host
-        .os_family
-        .as_deref()
-        .unwrap_or("linux")
-        .to_ascii_lowercase();
+    let mut family = host.os_family.clone();
+    let mut detection_error = None;
+    if state.synced(&host.id) {
+        family = host_states.lock().unwrap().get(&host.id).and_then(|s| s.detected_family.clone());
+        if family.is_none() {
+            let test = connection_result(session::capture(&host, &host_states, Probe::Detect, 8).await);
+            if test.ok {
+                family = test.os_family;
+                host_states.lock().unwrap().entry(host.id.clone()).or_default().detected_family = family.clone();
+            } else {
+                detection_error = Some(anyhow!(test.error.unwrap_or_else(|| "SSH detection failed".into())));
+            }
+        }
+    }
 
     let mut kernel = None;
-    let res = if family == "openwrt" {
-        poll_openwrt(&host, address, host.ssh_key_path.as_deref(), &host_states).await
+    let detected = detection_error.is_none();
+    let res = if let Some(err) = detection_error {
+        Err(err)
+    } else if family.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("openwrt")) {
+        poll_openwrt(&host, &host_states).await
     } else {
         let inspect = state.storage.rules_for(&host.id).is_ok_and(|rules| {
             rules
@@ -889,8 +822,6 @@ async fn poll_one_ssh_host(
         });
         poll_linux(
             &host,
-            address,
-            host.ssh_key_path.as_deref(),
             &host_states,
             inspect,
             &mut kernel,
@@ -908,7 +839,7 @@ async fn poll_one_ssh_host(
     // Only apply connection backoff when both telemetry and a minimal SSH check
     // fail. Never persist a heartbeat or evaluate alert thresholds against it.
     let reachable = res.is_ok()
-        || (!session_ending() && ssh_responds(address, host.ssh_key_path.as_deref()).await);
+        || (detected && !session_ending() && ssh_responds(address, host.ssh_key_path.as_deref()).await);
     if reachable {
         let mut map = host_states.lock().expect("ssh state lock");
         let st = map.entry(host.id.clone()).or_default();
@@ -920,8 +851,9 @@ async fn poll_one_ssh_host(
     }
 
     match res {
-        Ok(snap) => {
+        Ok(mut snap) => {
             let pending = PendingSample {
+                temperatures: state.ring.record_temperatures(&mut snap),
                 host_id: snap.host_id.clone(),
                 point: snap.to_metric_point(),
                 disk_points: snap.to_disk_io_points(),
@@ -988,11 +920,9 @@ async fn poll_one_ssh_host(
 
 async fn poll_openwrt(
     host: &HostRecord,
-    address: &str,
-    ssh_key: Option<&str>,
     host_states: &Arc<Mutex<HashMap<String, PerHostState>>>,
 ) -> Result<HostSnapshot> {
-    let (out, _) = run_ssh_script(address, ssh_key, "sh -s", OPENWRT_PROBE_SCRIPT, 12).await?;
+    let (out, _) = session::capture(host, host_states, Probe::OpenWrt, 12).await?;
     let raw: Value = serde_json::from_str(out.trim())?;
     let board: Value = serde_json::from_str(raw["board"].as_str().unwrap_or("{}"))?;
     let info: Value = serde_json::from_str(raw["info"].as_str().unwrap_or("{}"))?;
@@ -1030,12 +960,8 @@ async fn poll_openwrt(
         })
         .unwrap_or_default();
 
-    let temp_c = raw["temperature"]
-        .as_str()
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .map(|v| if v >= 1000.0 { v / 1000.0 } else { v })
-        .filter(|&v| v > 0.0 && v < 180.0)
-        .map(|v| (v * 10.0).round() / 10.0);
+    let temperatures = lumen_collector::temperatures::parse(raw["temperature"].as_str().unwrap_or(""));
+    let temp_c = lumen_collector::temperatures::cpu_max(&temperatures);
 
     let mem = &info["memory"];
     let total_bytes = mem["total"].as_u64().unwrap_or(0);
@@ -1085,9 +1011,12 @@ async fn poll_openwrt(
         hostname,
         os_name,
         os_family: "openwrt".into(),
+        temperatures,
         boot_id: raw["boot_id"].as_str().map(str::to_owned),
         root_read_only: None,
         collection_issues: vec![],
+        gpu_fallback: None,
+        hardware: None,
         arch,
         kernel,
         machine_model,
@@ -1132,30 +1061,30 @@ async fn poll_openwrt(
 
 async fn poll_linux(
     host: &HostRecord,
-    address: &str,
-    ssh_key: Option<&str>,
     host_states: &Arc<Mutex<HashMap<String, PerHostState>>>,
     inspect: bool,
     kernel: &mut Option<Option<crate::diagnostics::KernelBatch>>,
 ) -> Result<HostSnapshot> {
-    let script;
-    let probe = if inspect {
-        script = LINUX_PROBE_SCRIPT.replace(
-            "# KERNEL_PROBE",
-            concat!(
-                "echo '===KERNEL==='\nprobe KERNEL 2 python3 - <<'LUMEN_KERNEL'\n",
-                include_str!("kernel_probe.py"),
-                "\nLUMEN_KERNEL\n"
-            ),
-        );
-        &script
-    } else {
-        LINUX_PROBE_SCRIPT
+    let scan = {
+        let mut hosts = host_states.lock().expect("ssh state lock");
+        let next = &mut hosts.entry(host.id.clone()).or_default().next_hardware;
+        let now = Instant::now();
+        let due = next.is_none_or(|t| now >= t);
+        if due {
+            *next = Some(now + Duration::from_secs(lumen_core::HARDWARE_INTERVAL_SECS));
+        }
+        due
+    };
+    let probe = match (inspect, scan) {
+        (false, false) => Probe::Linux,
+        (true, false) => Probe::LinuxKernel,
+        (false, true) => Probe::LinuxHardware,
+        (true, true) => Probe::LinuxKernelHardware,
     };
     let mut out = Vec::new();
     let result = tokio::time::timeout(
         Duration::from_secs(16),
-        run_ssh_into(address, ssh_key, "sh -s", probe, &mut out),
+        session::run(host, host_states, probe, &mut out),
     )
     .await;
     let text = String::from_utf8_lossy(&out);
@@ -1175,6 +1104,12 @@ async fn poll_linux(
             parse_linux_snapshot(host, &text, true, host_states).map_err(|_| anyhow!(elapsed))
         }
     }
+}
+
+#[derive(Default, serde::Deserialize)]
+struct GpuProbe {
+    gpus: Vec<GpuDevice>,
+    fallback: Option<GpuFallback>,
 }
 
 fn parse_linux_snapshot(
@@ -1206,7 +1141,7 @@ fn parse_linux_snapshot(
 
     let mut collection_issues = Vec::new();
     let interrupted_tag = interrupted.split("===").next().unwrap_or_default();
-    if timed_out && !matches!(interrupted_tag, "END" | "GPU_NVML") {
+    if timed_out && !matches!(interrupted_tag, "END" | "GPU_NVML" | "HARDWARE" | "ISSUE_HARDWARE") {
         // Subsequent stages have no readings either.
         collection_issues.push(CollectionIssue::Timeout(CollectionSource::Partial));
     }
@@ -1290,13 +1225,10 @@ fn parse_linux_snapshot(
         sections.get("CPU_END").map(|s| s.as_str()).unwrap_or(""),
     );
 
-    let temp_c = sections
-        .get("TEMP")
-        .and_then(|s| s.lines().next())
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .map(|v| if v >= 1000.0 { v / 1000.0 } else { v })
-        .filter(|&v| v > 0.0 && v < 150.0)
-        .map(|v| (v * 10.0).round() / 10.0);
+    let temperatures = lumen_collector::temperatures::parse(
+        sections.get("TEMP").map(String::as_str).unwrap_or(""),
+    );
+    let temp_c = lumen_collector::temperatures::cpu_max(&temperatures);
 
     // Memory breakdown
     let mut mem_kb = HashMap::new();
@@ -1376,14 +1308,14 @@ fn parse_linux_snapshot(
         .iter()
         .map(|c| (c.short_id.clone(), c.name.clone()))
         .collect();
-    let mut gpus: Vec<GpuDevice> = match sections.get("GPU_NVML").filter(|s| !s.is_empty()) {
+    let GpuProbe { mut gpus, fallback } = match sections.get("GPU_NVML").filter(|s| !s.is_empty()) {
         Some(json) => serde_json::from_str(json).unwrap_or_else(|_| {
             if !sections.contains_key("ISSUE_GPU_NVML") {
                 collection_issues.push(CollectionIssue::Failed(CollectionSource::Gpu));
             }
-            vec![]
+            GpuProbe::default()
         }),
-        None => vec![],
+        None => GpuProbe::default(),
     };
     for g in &mut gpus {
         for p in &mut g.processes {
@@ -1395,12 +1327,19 @@ fn parse_linux_snapshot(
         }
     }
 
-    Ok(HostSnapshot {
+    let mut snapshot = HostSnapshot {
         host_id: host.id.clone(),
         hostname,
         os_name,
         os_family,
         collection_issues,
+        temperatures,
+        gpu_fallback: None,
+        hardware: if interrupted_tag == "HARDWARE" || sections.contains_key("ISSUE_HARDWARE") {
+            Some(Default::default())
+        } else {
+            sections.get("HARDWARE").map(|s| serde_json::from_str(s).unwrap_or_default())
+        },
         boot_id: sections.get("BOOT_ID").cloned(),
         root_read_only: match sections.get("ROOT_MODE").map(String::as_str) {
             Some("ro") => Some(true),
@@ -1442,7 +1381,11 @@ fn parse_linux_snapshot(
         gpus,
         docker,
         ai_servers: Vec::new(),
-    })
+    };
+    if let Some(fallback) = fallback {
+        snapshot.set_gpu_fallback(fallback);
+    }
+    Ok(snapshot)
 }
 
 fn split_sections(text: &str) -> HashMap<String, String> {
@@ -2414,6 +2357,363 @@ mod tests {
     }
 
     #[test]
+    fn socket_counters_reset_after_loss_or_reboot() -> Result<()> {
+        let state = crate::ring::RingStore::new();
+        state.ensure_host(&ssh_host());
+        let record = |at_ms: i64, boot: &str, count: u64| -> Result<u64> {
+            let mut snap = parse_sample(
+                &format!("{CORE_SAMPLE}===BOOT_ID===\n{boot}\n===TEMP===\ncount|1|{count}\n\
+                    coretemp|coretemp.0|Package id 0|47000|79000\n\
+                    coretemp|coretemp.1|Package id 1|62000|95000\n===END===\n"),
+                false,
+            )?;
+            assert_eq!(snap.cpu.temp_c, Some(62.));
+            snap.at_ms = at_ms;
+            let points = state.record_temperatures(&mut snap);
+            state.push_snapshot(snap, HostMode::Ssh);
+            Ok(points.iter().find(|p| p.id == "cpu:1").unwrap().events)
+        };
+        assert_eq!(record(1000, "a", 900)?, 0);
+        assert_eq!(record(9000, "a", 903)?, 3);
+        assert_eq!(record(17000, "b", 1000)?, 0);
+        assert_eq!(record(57000, "b", 1100)?, 0);
+        assert_eq!(record(65000, "b", 1)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_identical_scans_do_no_writes_even_after_restart() -> Result<()> {
+        use crate::{hardware::Monitor, storage::Storage};
+        use lumen_core::HardwareKind;
+        let path = std::env::temp_dir().join(format!("lumen-hardware-{}", uuid::Uuid::new_v4()));
+        let db = Storage::open(&path)?;
+        let writes = || {
+            db.meta
+                .lock()
+                .unwrap()
+                .query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let mut monitor = Monitor::default();
+        let data = serde_json::json!({
+            "system":{"cuda":"/usr/lib/libcuda.so.595.91.07"},
+            "groups":{"network":[
+                {"id":"a","name":"eth0","fields":{"state":"up","speed_mbps":"1000","version":"1"}},
+                {"id":"b","name":"eth1","fields":{"state":"down"}}
+            ]}
+        });
+        let mut s = parse_sample(
+            &format!("{CORE_SAMPLE}===HARDWARE===\n{data}\n===END===\n"),
+            false,
+        )?;
+        // Local collectors deliver the first inventory asynchronously.
+        monitor.observe(&db, &parse_sample(CORE_SAMPLE, false)?)?;
+        monitor.observe(&db, &s)?;
+        let original = writes();
+        for i in 0..50 {
+            s.at_ms += 60000;
+            s.cpu.usage_pct = i as f32;
+            s.hardware
+                .as_mut()
+                .unwrap()
+                .groups
+                .get_mut(&HardwareKind::Network)
+                .unwrap()
+                .reverse();
+            assert!(monitor.observe(&db, &s)?.is_empty());
+        }
+        monitor = Monitor::load(&db.meta.lock().unwrap())?;
+        monitor.observe(&db, &s)?;
+        assert_eq!(writes(), original);
+        assert_eq!(
+            monitor.report(&db, "node")?["history"],
+            serde_json::json!([])
+        );
+        let rows = s
+            .hardware
+            .as_mut()
+            .unwrap()
+            .groups
+            .get_mut(&HardwareKind::Network)
+            .unwrap();
+        rows[0].fields.insert("version".into(), "2".into());
+        assert!(monitor.observe(&db, &s)?.is_empty());
+        let after = writes();
+        monitor.observe(&db, &s)?;
+        let result = monitor.report(&db, "node")?;
+        assert_eq!(result["history"].as_array().unwrap().len(), 1);
+        assert_eq!(result["history"][0]["before"]["version"], "1");
+        assert_eq!(result["history"][0]["after"]["version"], "2");
+        assert_eq!(writes(), after);
+        let truncated = parse_sample(&format!("{CORE_SAMPLE}===HARDWARE===\n{{"), true)?;
+        assert!(truncated.collection_issues.is_empty());
+        monitor.observe(&db, &truncated)?;
+        assert_eq!(writes(), after);
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_fault_confirmation_ignores_partial_reads_and_keeps_good_driver() -> Result<()> {
+        use crate::{alerts::AlertEngine, storage::Storage};
+        use serde_json::json;
+        let path = std::env::temp_dir().join(format!("lumen-driver-{}", uuid::Uuid::new_v4()));
+        let db = Arc::new(Storage::open(&path)?);
+        let engine = AlertEngine::new(db.clone())?;
+        let rules: Vec<_> = db
+            .list_alert_rules()?
+            .into_iter()
+            .filter(|r| r.metric == "hardware_fault")
+            .collect();
+        let mut s = parse_sample(CORE_SAMPLE, false)?;
+        let disk = json!({"id":"nvme-a","name":"SSD","fields":{"firmware":"01"}});
+        let mut observe = |scan: Value| {
+            s.at_ms += 1;
+            s.hardware = serde_json::from_value(scan).unwrap();
+            engine.evaluate(&s, &rules)
+        };
+        let ok = json!({"groups":{"disk":[disk]}});
+        let missing = json!({"groups":{"disk":[]}});
+        for input in [
+            ok.clone(),
+            missing.clone(),
+            json!({}),
+            missing.clone(),
+            Value::Null,
+        ] {
+            assert!(observe(input).is_empty());
+        }
+        let events = observe(missing.clone());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].subject, "SSD");
+        assert!(observe(missing).is_empty());
+        assert!(observe(ok).is_empty());
+        assert_eq!(
+            engine.hardware("node")?["history"][0]["action"],
+            "recovered"
+        );
+        s.at_ms += 1;
+        s.gpus.push(serde_json::from_value(
+            json!({"index":0,"name":"A800","uuid":"GPU-A",
+            "driver_version":"595.91.07","vram_used_mb":1,"vram_total_mb":81920,
+            "processes":[],"throttle_reasons":[]}),
+        )?);
+        s.hardware = Some(serde_json::from_value(
+            json!({"system":{"default_nvml":"595.91.07"}}),
+        )?);
+        engine.evaluate(&s, &rules);
+        let mut healthy = s.clone();
+        s.at_ms += 1;
+        s.hardware = None;
+        s.gpus.clear();
+        s.set_gpu_fallback(serde_json::from_value(json!({"kind":"driver_mismatch",
+            "kernel_version":"595.91.07","library_version":"595.112.07","devices":[]}))?);
+        engine.evaluate(&s, &rules);
+        let result = engine.hardware("node")?;
+        assert_eq!(result["baseline"]["good_system"]["telemetry"], "native");
+        assert_eq!(
+            result["baseline"]["good_system"]["default_nvml"],
+            "595.91.07"
+        );
+        assert_eq!(result["baseline"]["system"]["default_nvml"], "595.112.07");
+        assert_eq!(
+            result["history"][0]["after"]["telemetry"],
+            "driver_mismatch"
+        );
+        s.at_ms += 1;
+        engine.evaluate(&s, &rules);
+        assert_eq!(engine.hardware("node")?["history"], result["history"]);
+        healthy.at_ms = s.at_ms + 1;
+        engine.evaluate(&healthy, &rules);
+        let recovered = engine.hardware("node")?;
+        assert_eq!(recovered["history"][0]["after"]["telemetry"], "native");
+        assert_eq!(recovered["baseline"]["system"]["default_nvml"], "595.91.07");
+        engine.clear(None, Some("node"))?;
+        assert_eq!(engine.hardware("node")?, Value::Null);
+        drop(engine);
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_link_recovery_and_history_retention() -> Result<()> {
+        use crate::{hardware::Monitor, storage::Storage};
+        use serde_json::json;
+        let path = std::env::temp_dir().join(format!("lumen-link-{}", uuid::Uuid::new_v4()));
+        let db = Storage::open(&path)?;
+        let mut monitor = Monitor::default();
+        let mut s = parse_sample(CORE_SAMPLE, false)?;
+        let mut scan = |fields: Value| {
+            s.at_ms += 300_000;
+            s.hardware = Some(
+                serde_json::from_value(json!({"groups":{"network":[
+                    {"id":"pci0","name":"eth0","fields":fields}
+                ]}}))
+                .unwrap(),
+            );
+            monitor.observe(&db, &s)
+        };
+        let fast = json!({"speed_mbps":"1000","state":"up","driver":"igb"});
+        let slow = json!({"speed_mbps":"100","state":"up","driver":"igb"});
+        assert!(scan(fast.clone())?.is_empty());
+        assert!(scan(slow.clone())?.is_empty());
+        assert!(scan(json!({"state":"up"}))?.is_empty());
+        assert!(scan(slow.clone())?.is_empty());
+        assert_eq!(scan(slow.clone())?.len(), 1);
+        assert!(scan(slow)?.is_empty());
+        assert!(scan(json!({"driver":"igb"}))?.is_empty());
+        assert!(scan(fast)?.is_empty());
+        let events = monitor.report(&db, "node")?;
+        assert_eq!(events["history"].as_array().unwrap().len(), 2);
+        assert_eq!(events["history"][0]["action"], "recovered");
+        assert_eq!(events["history"][1]["issue"], "link_slower");
+        for n in 0..205 {
+            s.kernel = Some(format!("6.{n}"));
+            assert!(monitor.observe(&db, &s)?.is_empty());
+        }
+        let count: i64 = db.meta.lock().unwrap().query_row(
+            "SELECT count(*) FROM hardware_changes",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 200);
+        assert_eq!(
+            monitor.report(&db, "node")?["history"][0]["after"]["kernel"],
+            "6.204"
+        );
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_inventory_is_visible_without_fabricating_metrics() -> Result<()> {
+        let sample = format!(
+            "{CORE_SAMPLE}===GPU_NVML===\n{}\n===END===\n",
+            serde_json::json!({
+                "gpus": [],
+                "fallback": {
+                    "kind": "driver_mismatch", "kernel_version": "595.91.07",
+                    "library_version": "595.112.07",
+                    "devices": [{"name": "A800", "pci_bus_id": "0000:50:00.0",
+                                 "uuid": "GPU-A", "minor": 3}]
+                }
+            })
+        );
+        let snap = parse_sample(&sample, false)?;
+        let summary = snap.to_summary("node", HostMode::Ssh, true);
+        assert_eq!(summary.gpu_count, 1);
+        assert!(summary.capabilities.gpu);
+        assert_eq!(
+            summary.gpu_fallback_kind,
+            Some(lumen_core::GpuFallbackKind::DriverMismatch)
+        );
+        assert_eq!(
+            summary.collection_issues,
+            [CollectionIssue::Failed(CollectionSource::Gpu)]
+        );
+        assert_eq!(summary.cpu_pct, Some(25.));
+        assert!(summary.vram_used_mb.is_none() && summary.vram_total_mb.is_none());
+        assert!(summary.gpu_util_max.is_none() && snap.to_metric_point().gpu_temp_max.is_none());
+        assert!(snap.to_gpu_points().is_empty() && snap.to_gpu_proc_points().is_empty());
+        let unavailable =
+            parse_sample(&sample.replace("driver_mismatch", "nvml_unavailable"), false)?;
+        assert_eq!(unavailable.collection_issues, summary.collection_issues);
+        Ok(())
+    }
+
+    #[test]
+    fn driver_warning_survives_fallback_restart_and_partial_samples() -> Result<()> {
+        use crate::{alerts::AlertEngine, storage::Storage};
+        let path = std::env::temp_dir().join(format!("lumen-nvml-{}", uuid::Uuid::new_v4()));
+        let db = Arc::new(Storage::open(&path)?);
+        let mut rules = db.rules_for("node")?;
+        rules.retain(|r| matches!(r.metric.as_str(), "gpu_driver" | "gpu_missing" | "gpu_temp_c"));
+        for r in rules.iter_mut().filter(|r| r.metric == "gpu_temp_c") {
+            r.enabled = true;
+            r.duration_s = 0;
+        }
+        let sample = serde_json::json!({
+            "gpus":[{"index":0,"name":"A800","uuid":"GPU-A","vram_used_mb":1,
+                "vram_total_mb":81920,"temp_c":90,"throttle_reasons":[],"processes":[]}],
+            "fallback":{"kind":"matched_nvml","kernel_version":"595.91.07",
+                "library_version":"595.112.07","devices":[]}
+        });
+        let snap = parse_sample(&format!("{CORE_SAMPLE}===GPU_NVML===\n{sample}\n===END===\n"), false)?;
+        let engine = AlertEngine::new(db.clone())?;
+        let events = engine.evaluate(&snap, &rules);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().any(|e| e.rule_id == "builtin-gpu_driver" && e.severity == "warn"
+            && e.message.contains("兼容 NVML") && e.message.contains("595.112.07") && !e.one_shot));
+        assert!(events.iter().any(|e| e.rule_id == "builtin-gpu_temp_c"));
+        drop(engine);
+        let engine = AlertEngine::new(db.clone())?;
+        let mut native = snap.clone();
+        native.gpu_fallback = None;
+        let mut lost = snap.clone();
+        lost.gpus.clear();
+        lost.gpu_fallback.as_mut().unwrap().kind = lumen_core::GpuFallbackKind::DriverMismatch;
+        lost.collection_issues.push(CollectionIssue::Failed(CollectionSource::Gpu));
+        let mut empty = native.clone();
+        empty.gpus.clear();
+        let mut partial = native.clone();
+        partial.collection_issues.push(CollectionIssue::Timeout(CollectionSource::Partial));
+        let mut time = snap.at_ms;
+        for mut s in [lost, snap.clone(), native.clone(), partial, native.clone(), snap] {
+            time += 8000;
+            s.at_ms = time;
+            assert!(engine.evaluate(&s, &rules).is_empty());
+        }
+        rules.retain(|r| r.metric == "gpu_driver");
+        for mut s in [empty, native.clone()] {
+            time += 8000;
+            s.at_ms = time;
+            assert!(engine.evaluate(&s, &rules).is_empty());
+        }
+        assert_eq!(db.list_alert_events(true)?.len(), 2);
+        native.at_ms = time + 8000;
+        let resolved = engine.evaluate(&native, &rules);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].severity, "resolved");
+        assert_eq!(resolved[0].rule_id, "builtin-gpu_driver");
+        assert_eq!(db.list_alert_events(true)?[0].rule_id, "builtin-gpu_temp_c");
+        drop(engine);
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn matched_nvml_preserves_telemetry_and_ordinary_samples_clear_fallback() -> Result<()> {
+        let mut probe = serde_json::json!({
+            "gpus": [{"name": "A800", "index": 0, "uuid": "GPU-A", "util_pct": 98.,
+                "temp_c": 63., "memory_temp_c": 72., "vram_used_mb": 60747.3, "vram_total_mb": 81920.,
+                "throttle_reasons": [], "processes": []}],
+            "fallback": {"kind": "matched_nvml", "kernel_version": "595.91.07",
+                         "library_version": "595.112.07", "devices": []}
+        });
+        for matched in [true, false] {
+            if !matched {
+                probe["fallback"] = Value::Null;
+            }
+            let snap = parse_sample(
+                &format!("{CORE_SAMPLE}===GPU_NVML===\n{probe}\n===END===\n"),
+                false,
+            )?;
+            assert!(snap.collection_issues.is_empty());
+            assert_eq!(snap.gpu_fallback.is_some(), matched);
+            assert_eq!(snap.gpus[0].memory_temp_c, Some(72.));
+            let point = &snap.to_gpu_points()[0];
+            assert_eq!(point.util_pct, Some(98.));
+            assert_eq!(point.temp_c, Some(63.));
+            assert_eq!(point.vram_used_mb, 60747.3);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hardware_and_workload_transitions_survive_restart() -> Result<()> {
         use crate::{alerts::AlertEngine, storage::Storage};
         use serde_json::json;
@@ -2456,8 +2756,10 @@ mod tests {
         s.boot_id = Some(uuid::Uuid::new_v4().to_string());
         s.root_read_only = Some(true);
         s.gpus.clear();
-        s.collection_issues
-            .push(CollectionIssue::Failed(CollectionSource::Gpu));
+        s.set_gpu_fallback(serde_json::from_value(json!({
+            "kind":"driver_mismatch", "devices":[{"name":"Test","pci_bus_id":"0000:50:00.0",
+                "minor":1,"uuid":"GPU-B"}]
+        }))?);
         s.docker.items[0].state = "exited".into();
         s.docker.items[0].exit_code = Some(137);
         let changes = engine.evaluate(&s, &rules);
@@ -2478,6 +2780,7 @@ mod tests {
         );
         s.at_ms += 1;
         s.collection_issues.clear();
+        s.gpu_fallback = None;
         s.root_read_only = None;
         let missing = engine.evaluate(&s, &rules);
         assert_eq!(missing.len(), 1);

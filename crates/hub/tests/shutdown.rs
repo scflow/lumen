@@ -6,6 +6,66 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 #[tokio::test]
+async fn loopback_hub_guards_origin_and_flushes_on_shutdown() -> anyhow::Result<()> {
+    let data_dir = std::env::temp_dir().join(format!("lumen-local-{}", uuid::Uuid::new_v4()));
+    let hub = start_hub(HubConfig {
+        bind_ip: [127, 0, 0, 1],
+        port: 0,
+        mcp_port: 0,
+        flush_secs: 120,
+        data_dir: data_dir.clone(),
+        ..HubConfig::default()
+    })
+    .await?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let url = format!("{}/api/v1/fleet", hub.url());
+    for (header, value) in [
+        ("origin", "https://other.example"),
+        ("host", "other.example"),
+    ] {
+        let response = client.get(&url).header(header, value).send().await?;
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+    client
+        .get(&url)
+        .header("host", "127.0.0.1:19800")
+        .header("origin", "http://127.0.0.1:19800")
+        .send()
+        .await?
+        .error_for_status()?;
+    let history = format!("{}/api/v1/hosts/local/history?range=15m", hub.url());
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let response = client.get(&history).send().await?.error_for_status()?;
+            let body: serde_json::Value = response.json().await?;
+            if body["timestamps"]
+                .as_array()
+                .is_some_and(|ts| !ts.is_empty())
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    assert!(
+        Storage::open(&data_dir)?
+            .query_history("local", "15m", &[], &[], &[], &[])?
+            .timestamps
+            .is_empty()
+    );
+    hub.shutdown().await;
+    assert!(
+        !Storage::open(&data_dir)?
+            .query_history("local", "15m", &[], &[], &[], &[])?
+            .timestamps
+            .is_empty()
+    );
+    std::fs::remove_dir_all(data_dir)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn shutdown_finishes_with_an_open_dashboard_stream() -> anyhow::Result<()> {
     let data_dir = std::env::temp_dir().join(format!("lumen-shutdown-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&data_dir)?;

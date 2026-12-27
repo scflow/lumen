@@ -331,11 +331,13 @@ fn main() {
             // Loopback-only embedded Hub (fixed preferred port 19900 so WebView2 localStorage
             // persists theme/language cleanly, with automatic fallback if busy).
             let cfg = HubConfig {
+                auth_required: false,
                 bind_ip: [127, 0, 0, 1],
                 port: env_parse("LUMEN_DESKTOP_PORT", 19900),
                 fallback_ports: true,
                 mcp_port: env_parse("LUMEN_MCP_PORT", 0),
                 sample_secs: env_parse("LUMEN_SAMPLE_SECS", 2).max(1),
+                flush_secs: env_parse("LUMEN_FLUSH_SECS", 5),
                 ssh_interval_secs: env_parse("LUMEN_SSH_INTERVAL_SECS", 8).max(3),
                 retention_days: env_parse("LUMEN_RETENTION_DAYS", 90),
                 data_dir: data_dir.clone(),

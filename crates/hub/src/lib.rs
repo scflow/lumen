@@ -6,13 +6,16 @@
 
 pub mod alerts;
 pub mod api;
+mod auth;
 mod diagnostics;
+mod hardware;
 pub mod mcp;
 pub mod notifications;
 mod profiles;
 pub mod ring;
 pub mod ssh_config;
 pub mod ssh_poller;
+mod ssh_sync;
 pub mod storage;
 mod updates;
 
@@ -49,6 +52,8 @@ pub trait DesktopWindowHandler: Send + Sync {
 }
 
 pub struct AppState {
+    pub(crate) ssh_sync: Option<ssh_sync::SshSync>,
+    pub(crate) auth: Option<auth::DashboardAuth>,
     pub ring: RingStore,
     pub storage: Arc<Storage>,
     pub collector: Arc<LocalCollector>,
@@ -64,6 +69,7 @@ pub struct AppState {
 
 #[derive(Clone)]
 pub struct HubConfig {
+    pub auth_required: bool,
     /// IPv4 address to bind HTTP server on (`[0,0,0,0]` for server, `[127,0,0,1]` for desktop).
     pub bind_ip: [u8; 4],
     /// Preferred HTTP port (e.g. `9800` for server, `19900` for desktop).
@@ -73,6 +79,8 @@ pub struct HubConfig {
     /// Optional MCP HTTP port (`0` disables MCP listener).
     pub mcp_port: u16,
     pub sample_secs: u64,
+    /// Maximum time between metric commits. A full batch is committed sooner.
+    pub flush_secs: u64,
     pub ssh_interval_secs: u64,
     pub retention_days: i64,
     pub data_dir: PathBuf,
@@ -84,11 +92,13 @@ pub struct HubConfig {
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
+            auth_required: false,
             bind_ip: [0, 0, 0, 0],
             port: 9800,
             fallback_ports: false,
             mcp_port: 9810,
             sample_secs: 2,
+            flush_secs: 5,
             ssh_interval_secs: 8,
             retention_days: 90,
             data_dir: PathBuf::from("./data"),
@@ -142,13 +152,27 @@ async fn bind_http_listener(cfg: &HubConfig) -> anyhow::Result<TcpListener> {
 /// in background Tokio tasks and return once the HTTP listener is bound and ready.
 pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
     let sample_secs = cfg.sample_secs.max(1);
+    let flush_secs = cfg.flush_secs.clamp(1, 300);
     let ssh_secs = cfg.ssh_interval_secs.max(3);
     let retention_days = cfg.retention_days;
 
+    anyhow::ensure!(!cfg.auth_required || cfg.mcp_port == 0, "Set LUMEN_MCP_PORT=0 when dashboard authentication is enabled");
     let storage = Arc::new(Storage::open(&cfg.data_dir)?);
+    let auth = cfg.auth_required.then(|| {
+        auth::DashboardAuth::open(&storage, &cfg.data_dir, cfg.bind_ip[0] == 127)
+    }).transpose()?;
     let ring = RingStore::new();
-    for host in storage.list_hosts().unwrap_or_default() {
-        ring.ensure_host(&host);
+    let manual = storage.list_hosts().unwrap_or_default();
+    for host in &manual {
+        ring.ensure_host(host);
+    }
+    // Queued deliveries can run before the first SSH poll after a restart.
+    let ssh_sync = ssh_sync::enabled().then(ssh_sync::SshSync::default);
+    if let Some(sync) = &ssh_sync {
+        let (_, synced) = sync.refresh(&manual);
+        for host in synced {
+            ring.ensure_host(&host);
+        }
     }
 
     let collector = Arc::new(LocalCollector::new("local", cfg.host_root.clone()));
@@ -157,6 +181,8 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
     let cancel = CancellationToken::new();
 
     let state = Arc::new(AppState {
+        ssh_sync,
+        auth,
         ring,
         storage: storage.clone(),
         collector,
@@ -169,11 +195,11 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
         desktop_window: cfg.desktop_window.clone(),
     });
 
-    // 1) Batched SQLite writer (flushes every 5s in one transaction per weekly shard)
+    // 1) One transaction per weekly shard, bounded by time and sample count.
     let writer_handle = {
         let storage = storage.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move { run_batched_writer(storage, write_rx, cancel).await })
+        tokio::spawn(run_batched_writer(storage, write_rx, cancel, Duration::from_secs(flush_secs)))
     };
 
     // 2) Local telemetry collector loop
@@ -234,13 +260,15 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
     // 5) Main Web + REST + SSE server
     let listener = bind_http_listener(&cfg).await?;
     let bound_addr = listener.local_addr()?;
-    let app = api::router(state.clone());
+    let local_only = cfg.desktop_window.is_none() && cfg.bind_ip[0] == 127;
+    let app = api::router(state.clone(), local_only);
 
     info!(
         version = lumen_core::VERSION,
         url = %format!("http://127.0.0.1:{}", bound_addr.port()),
         data_dir = %cfg.data_dir.display(),
         sample_secs,
+        flush_secs,
         "Lumen Hub started"
     );
 
@@ -286,11 +314,12 @@ async fn run_local_collector(state: Arc<AppState>, period: Duration, cancel: Can
             _ = ticker.tick() => {
                 let ai_cfgs = state.storage.list_ai_servers().unwrap_or_default();
                 let collection = state.collector.collect(&ai_cfgs);
-                let Some(snap) = cancel.run_until_cancelled(collection).await else {
+                let Some(mut snap) = cancel.run_until_cancelled(collection).await else {
                     break;
                 };
 
                 let pending = PendingSample {
+                    temperatures: state.ring.record_temperatures(&mut snap),
                     host_id: snap.host_id.clone(),
                     point: snap.to_metric_point(),
                     disk_points: snap.to_disk_io_points(),
@@ -320,9 +349,10 @@ async fn run_batched_writer(
     storage: Arc<Storage>,
     mut rx: mpsc::Receiver<PendingSample>,
     cancel: CancellationToken,
+    period: Duration,
 ) {
     let mut buffer = Vec::with_capacity(64);
-    let mut flush_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut flush_tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {

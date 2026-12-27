@@ -476,9 +476,14 @@ fn payload(
         detail.push_str(&format!("\n时间  {when}"));
         (title, detail)
     } else {
-        message::chat(notices, &c.name, label, reminder, now)
+        message::chat(notices, &c.name, reminder, now)
     };
-    let text = format!("{title}\n{detail}");
+    // Telegram has no card color to indicate severity.
+    let text = if c.kind == Kind::Telegram && matches!(color, "red" | "orange") {
+        format!("{title}\n{label}　{detail}")
+    } else {
+        format!("{title}\n{detail}")
+    };
     let (url, body) = match c.kind {
         Kind::Feishu => {
             let mut body = json!({"msg_type":"interactive","card":{
@@ -588,9 +593,10 @@ async fn deliver(
     // Only store locally generated diagnostics. Provider bodies and transport errors
     // can include the complete URL, a token, or private chat contents.
     let title = match notices.first() {
-        Some(n) if c.kind == Kind::Webhook || result == "credentials" => {
+        Some(n) if c.kind == Kind::Webhook => {
             format!("{title} · {}", n.event.host_id)
         }
+        Some(n) if result == "credentials" => format!("{title} {}", n.host),
         _ => title,
     };
     let conn = db.meta.lock().unwrap();
@@ -711,7 +717,11 @@ impl Pending {
     }
 }
 
-fn pending(db: &Storage, now: i64) -> Result<Vec<Pending>> {
+fn pending_with_names(
+    db: &Storage,
+    now: i64,
+    synced_name: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<Pending>> {
     let conn = db.meta.lock().unwrap();
     // Cancel delayed reminders on recovery or when a rule is disabled.
     conn.execute(
@@ -737,7 +747,13 @@ fn pending(db: &Storage, now: i64) -> Result<Vec<Pending>> {
             continue;
         };
         if channel.enabled {
-            let notice = Notice::new(Storage::read_alert(row)?, row.get(16)?);
+            let event = Storage::read_alert(row)?;
+            // SSH config aliases live in memory, outside the hosts table.
+            let name = row
+                .get::<_, Option<String>>(16)?
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| synced_name(&event.host_id));
+            let notice = Notice::new(event, name);
             let attempts = row.get(14)?;
             let reminder = row.get(15)?;
             if let Some(job) = jobs
@@ -822,7 +838,9 @@ pub async fn run(state: Arc<AppState>) {
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! { _=state.shutdown.cancelled()=>break, _=poll.tick()=>{} }
-        let jobs = match pending(&state.storage, Utc::now().timestamp()) {
+        let jobs = match pending_with_names(&state.storage, Utc::now().timestamp(), |id| {
+            state.ssh_sync.as_ref()?.display_name(id)
+        }) {
             Ok(jobs) => jobs,
             Err(err) => {
                 tracing::warn!(%err,"Cannot read notification queue");
@@ -843,6 +861,10 @@ pub async fn run(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending(db: &Storage, now: i64) -> Result<Vec<Pending>> {
+        pending_with_names(db, now, |_| None)
+    }
 
     #[test]
     fn retries_stop_and_skip_permanent_failures() {
@@ -926,9 +948,9 @@ mod tests {
         let start = 1_700_000_000;
         let channel = channel(Kind::Feishu);
         for (name, seconds, expected) in [
-            ("web", 536, "web 已上线 · 失联 8分56秒"),
-            ("Node-01", 568, "Node-01 已上线 · 失联 9分28秒"),
-            ("Node-01", 197, "Node-01 已上线 · 失联 3分17秒"),
+            ("web", 536, "web 已恢复，离线了 8 分 56 秒"),
+            ("Node-01", 568, "Node-01 已恢复，离线了 9 分 28 秒"),
+            ("Node-01", 197, "Node-01 已恢复，离线了 3 分 17 秒"),
         ] {
             let e = connection_event("internal-id", start, seconds, true);
             let (_, body, logged) = payload(
@@ -942,11 +964,83 @@ mod tests {
             assert_eq!(logged, expected);
             assert_eq!(card["header"]["title"]["content"], expected);
             assert_eq!(card["header"]["template"], "green");
+            assert!(!card.to_string().contains('·'));
             let detail = card["elements"][0]["text"]["content"].as_str().unwrap();
             assert!(!detail.contains("Lumen") && detail.contains("SSH") && detail.contains('–'));
             assert_eq!(detail.lines().count(), 1);
             assert!(!detail.contains("重新上线"));
         }
+    }
+
+    #[test]
+    fn queued_feishu_cards_use_synced_aliases_without_changing_host_ids() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lumen-alias-{}", uuid::Uuid::new_v4()));
+        let db = Storage::open(&dir)?;
+        let c = channel(Kind::Feishu);
+        let rule = db
+            .list_alert_rules()?
+            .into_iter()
+            .find(|r| r.id == "builtin-offline")
+            .unwrap();
+        db.meta.lock().unwrap().execute(
+            "INSERT INTO notification_channels VALUES(?,?,X'00')",
+            params![c.id, serde_json::to_string(&c)?],
+        )?;
+        let start = 1_700_000_000;
+        for id in [
+            "ssh-config-pro5000",
+            "ssh-config-ac2100",
+            "ssh-config-old-node",
+        ] {
+            db.insert_alert_event(&connection_event(id, start, 61, false), &rule)?;
+        }
+        let jobs = pending_with_names(&db, start + 62, |id| match id {
+            "ssh-config-pro5000" => Some("Pro5000".into()),
+            "ssh-config-ac2100" => Some("AC2100".into()),
+            _ => None, // Removed between enqueue and delivery.
+        })?;
+        assert_eq!(jobs.len(), 1);
+        let notices = &jobs[0].notices;
+        assert_eq!(notices[0].event.host_id, "ssh-config-pro5000");
+        let keys = Credentials::default();
+        let (_, card, title) = payload(&c, &keys, &notices[..1], false, start + 62);
+        assert_eq!(title, "Pro5000 失联 1 分 1 秒");
+        assert_eq!(card["card"]["header"]["title"]["content"], title);
+        for reminder in [false, true] {
+            let (_, card, _) = payload(&c, &keys, notices, reminder, start + 1900);
+            let details = &card["card"]["elements"][0]["text"]["content"];
+            assert!(
+                details
+                    .as_str()
+                    .unwrap()
+                    .contains("Pro5000、AC2100、old-node")
+            );
+            assert!(!card.to_string().contains("ssh-config-"));
+            assert!(!card.to_string().contains('·'));
+        }
+        let recovery = Notice::new(
+            connection_event("ssh-config-ac2100", start, 418, true),
+            Some("AC2100".into()),
+        );
+        let (_, _, title) = payload(&c, &keys, &[recovery], false, start + 418);
+        assert_eq!(title, "AC2100 已恢复，离线了 6 分 58 秒");
+        let mut disk = connection_event("ssh-config-a8002", start, 600, false);
+        disk.rule_id = "builtin-disk_pct".into();
+        disk.rule_name = "磁盘空间不足".into();
+        disk.subject = "/data".into();
+        disk.severity = "warn".into();
+        disk.value = 93.;
+        disk.threshold = 90.;
+        let (_, card, title) = payload(&c, &keys, &[Notice::new(disk, None)], false, start + 600);
+        assert_eq!(title, "a8002 /data 磁盘占用已达 93%");
+        assert_eq!(card["card"]["header"]["template"], "orange");
+        assert!(!card.to_string().contains('·'));
+        assert!(!card.to_string().contains("ssh-config-"));
+        let (_, hook, _) = payload(&channel(Kind::Webhook), &keys, notices, false, start + 62);
+        assert_eq!(hook["event"]["host_id"], "ssh-config-pro5000");
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -1079,7 +1173,7 @@ mod tests {
                 false,
                 start + 62,
             );
-            assert_eq!(title, format!("{host} 失联 1分钟"));
+            assert_eq!(title, format!("{host} 失联 1 分钟"));
             assert!(!body.to_string().contains("Lumen"));
             record_result(&db, job, "ok", start + 62)?;
         }
@@ -1139,16 +1233,21 @@ mod tests {
             false,
             end,
         );
-        assert_eq!(title, "gpu-01 等 3 台 已上线");
+        assert_eq!(title, "gpu-01 等 3 台主机已恢复");
         let detail = body["card"]["elements"][0]["text"]["content"]
             .as_str()
             .unwrap();
-        for line in [
-            "gpu-01 · 失联 1分2秒",
-            "gpu-02 · 失联 3分17秒",
-            "gpu-03 · 失联 9分28秒",
+        assert!(!detail.contains('·'));
+        for (host, duration) in [
+            ("gpu-01", "1 分 2 秒"),
+            ("gpu-02", "3 分 17 秒"),
+            ("gpu-03", "9 分 28 秒"),
         ] {
-            assert!(detail.contains(line));
+            assert!(
+                detail
+                    .lines()
+                    .any(|line| line.starts_with(host) && line.ends_with(duration))
+            );
         }
         let (_, body, _) = payload(
             &channel(Kind::Feishu),
@@ -1204,7 +1303,7 @@ mod tests {
         assert_eq!(job.notices.len(), 2);
         let (_, body, title) =
             payload(&c, &Credentials::default(), &job.notices, false, start + 61);
-        assert_eq!(title, "Node-01、web 失联 1分钟");
+        assert_eq!(title, "Node-01、web 失联 1 分钟");
         assert_eq!(body["card"]["header"]["template"], "red");
         let mut another = Notice::new(connection_event("x", start, 60, false), None);
         assert!(!job.accepts("other", &another, 0, false));
@@ -1234,7 +1333,7 @@ mod tests {
             true,
             start + 1866,
         );
-        assert_eq!(title, "Node-01 仍失联 31分6秒");
+        assert_eq!(title, "Node-01 已失联 31 分 6 秒，仍未恢复");
         drop(db);
         std::fs::remove_dir_all(dir)?;
         Ok(())
@@ -1257,7 +1356,9 @@ mod tests {
             false,
             e.ts,
         );
-        assert_eq!(title, "gpu01 · 严重 · GPU 2 温度 91°C");
+        assert_eq!(title, "gpu01 GPU 2 温度已达 91°C");
+        assert_eq!(card["card"]["header"]["template"], "red");
+        assert!(!card.to_string().contains('·'));
         assert!(card.to_string().contains("阈值 85°C"));
         let (_, hook, _) = payload(
             &channel(Kind::Webhook),
@@ -1277,6 +1378,37 @@ mod tests {
     }
 
     #[test]
+    fn chat_formats_legacy_event_details_without_repeating_the_title() {
+        let mut e = connection_event("ssh-config-gpu01", 1700000000, 120, false);
+        e.rule_id = "custom".into();
+        e.rule_name = "磁盘告警".into();
+        e.subject = "/data".into();
+        for (message, expected) in [
+            ("/data · 磁盘告警", None),
+            ("92.0% · 阈值 90%", Some("92.0%，阈值 90%")),
+        ] {
+            e.message = message.into();
+            let events = [Notice::new(e.clone(), None)];
+            let (_, body, title) = payload(
+                &channel(Kind::Feishu),
+                &Credentials::default(),
+                &events,
+                false,
+                e.ts,
+            );
+            assert_eq!(title, "gpu01 /data 磁盘告警");
+            let detail = body["card"]["elements"][0]["text"]["content"]
+                .as_str()
+                .unwrap();
+            assert!(!body.to_string().contains('·'));
+            assert!(!detail.contains("磁盘告警"));
+            if let Some(value) = expected {
+                assert!(detail.contains(value));
+            }
+        }
+    }
+
+    #[test]
     fn feishu_signs_cards_and_checks_application_status() {
         let hook = "https://open.feishu.cn/open-apis/bot/v2/hook/test-123";
         assert!(valid_url(hook, true));
@@ -1291,6 +1423,7 @@ mod tests {
         let (url, body, _) = payload(&channel(Kind::Feishu), &keys, &[], false, 1_700_000_000);
         assert_eq!(url, hook);
         assert_eq!(body["msg_type"], "interactive");
+        assert!(!body.to_string().contains('·'));
         assert_eq!(body["timestamp"], "1700000000");
         // Fixed compatibility vector, computed independently with Node's crypto library.
         assert_eq!(body["sign"], "8oT2n3SMKFfEnDoiwer8BUM/SjKLwe9SqoEIHlhDTKo=");
@@ -1347,7 +1480,7 @@ mod tests {
         assert_eq!(body["chat_id"], "-100123");
         assert_eq!(body["message_thread_id"], 42);
         let message = body["text"].as_str().unwrap();
-        assert!(message.contains("/data") && message.contains("5分钟"));
+        assert!(message.contains("/data") && message.contains("5 分钟"));
         assert!(!body.to_string().contains(token));
         assert_eq!(receipt(Kind::Telegram, 200, &json!({"ok":true})), "ok");
         assert_eq!(

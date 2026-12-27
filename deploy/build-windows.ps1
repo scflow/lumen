@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [switch]$Sign,
-    [switch]$NoBundle
+    [switch]$NoBundle,
+    [switch]$ExistingBundle
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,20 @@ if ($LASTEXITCODE -ne 0 -or $web.version -ne $version -or ($metadata.packages.ve
 }
 $notes = "$root/docs/releases/v$version.md"
 if ($Sign -and !(Test-Path -LiteralPath $notes -PathType Leaf)) { throw "Missing release notes $notes" }
+
+# Keep the exact tested installers when the desktop executable is already running.
+if ($ExistingBundle) {
+    if (!$Sign) { throw 'Use -ExistingBundle with -Sign.' }
+    $bundle = "$root/target/v$version/release/bundle"
+    $checksums = Get-Content -LiteralPath "$bundle/SHA256SUMS.txt"
+    foreach ($path in "nsis/Lumen_${version}_x64-setup.exe", "msi/Lumen_${version}_x64_zh-CN.msi") {
+        $file = Get-Item -LiteralPath "$bundle/$path"
+        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        if ($checksums -notcontains "$hash  $($file.Name)") { throw "Unexpected checksum for $path" }
+    }
+    & "$PSScriptRoot/sign-windows-release.ps1" -NotesFile $notes
+    return
+}
 
 # Version the deliverables while sharing Cargo intermediates across builds.
 $oldTarget = $env:CARGO_TARGET_DIR

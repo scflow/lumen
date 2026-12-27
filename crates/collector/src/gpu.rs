@@ -1,18 +1,23 @@
 //! Direct NVIDIA NVML GPU telemetry collector (<1ms per poll, zero subprocess forks)
 //! with PCIe, clocks, encoder/decoder utilization, throttle reasons, and process attribution.
 
-use lumen_core::{GpuDevice, GpuProcess};
+use lumen_core::{GpuDevice, GpuFallback, GpuFallbackKind, GpuIdentity, GpuProcess};
+use nvml_wrapper::Nvml;
 use nvml_wrapper::bitmasks::device::ThrottleReasons;
 use nvml_wrapper::enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor};
-use nvml_wrapper::enums::device::UsedGpuMemory;
-use nvml_wrapper::Nvml;
+use nvml_wrapper::enums::device::{SampleValue, UsedGpuMemory};
+use nvml_wrapper::structs::device::FieldId;
+use nvml_wrapper::sys_exports::field_id::NVML_FI_DEV_MEMORY_TEMP;
+use nvml_wrapper::error::NvmlError;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
 pub struct GpuCollector {
     nvml: Option<Nvml>,
     driver_version: Option<String>,
-    init_attempted: bool,
+    retry_at: Option<Instant>,
+    fallback: Option<GpuFallbackKind>,
 }
 
 impl GpuCollector {
@@ -20,26 +25,72 @@ impl GpuCollector {
         Self {
             nvml: None,
             driver_version: None,
-            init_attempted: false,
+            retry_at: None,
+            fallback: None,
         }
     }
 
     fn ensure_init(&mut self) {
-        if self.init_attempted {
+        if self.fallback == Some(GpuFallbackKind::MatchedNvml)
+            && self.retry_at.is_some_and(|t| Instant::now() >= t)
+        {
+            // Re-open the default library periodically while using a versioned one.
+            self.nvml = None;
+        }
+        if self.nvml.is_some() || self.retry_at.is_some_and(|t| Instant::now() < t) {
             return;
         }
-        self.init_attempted = true;
-        match Nvml::init() {
-            Ok(nvml) => {
-                let count = nvml.device_count().unwrap_or(0);
+        let result = Nvml::init().map(|nvml| (nvml, None)).or_else(|err| {
+            if !matches!(err, NvmlError::LibRmVersionMismatch) {
+                return Err(err);
+            }
+            let Some(version) = kernel_version() else {
+                return Err(err);
+            };
+            let soname = format!("libnvidia-ml.so.{version}");
+            Nvml::builder()
+                .lib_path(soname.as_ref())
+                .init()
+                .map(|nvml| (nvml, Some(GpuFallbackKind::MatchedNvml)))
+                .map_err(|_| err)
+        });
+        match result {
+            Ok((nvml, fallback)) => {
                 self.driver_version = nvml.sys_driver_version().ok();
-                info!(gpus = count, driver = ?self.driver_version, "NVML initialized (direct C API)");
+                info!(driver = ?self.driver_version, "NVML initialized (direct C API)");
+                self.fallback = fallback;
+                self.retry_at = fallback.map(|_| Instant::now() + Duration::from_secs(60));
                 self.nvml = Some(nvml);
             }
-            Err(err) => {
-                debug!(%err, "NVML unavailable on this host; GPU metrics disabled");
-            }
+            Err(err) => self.unavailable(err),
         }
+    }
+
+    fn unavailable(&mut self, err: NvmlError) {
+        debug!(%err, "NVML unavailable, retrying in 30s");
+        self.retry_at = Some(Instant::now() + Duration::from_secs(30));
+        self.fallback = if matches!(err, NvmlError::LibRmVersionMismatch) {
+            Some(GpuFallbackKind::DriverMismatch)
+        } else if self.nvml.is_some() || self.fallback.is_some() || kernel_version().is_some() {
+            Some(GpuFallbackKind::NvmlUnavailable)
+        } else {
+            None // No evidence of an NVIDIA device on this host.
+        };
+        self.nvml = None;
+    }
+
+    pub(crate) fn fallback(&self) -> Option<GpuFallback> {
+        let kind = self.fallback?;
+        Some(GpuFallback {
+            kind,
+            kernel_version: kernel_version(),
+            library_version: None,
+            devices: if cfg!(target_os = "linux") && kind != GpuFallbackKind::MatchedNvml {
+                inventory(std::path::Path::new("/proc/driver/nvidia/gpus"))
+            } else {
+                Vec::new()
+            },
+        })
     }
 
     pub fn collect(&mut self, pid_info: &HashMap<u32, (String, Option<u64>)>) -> Vec<GpuDevice> {
@@ -50,7 +101,10 @@ impl GpuCollector {
 
         let count = match nvml.device_count() {
             Ok(n) => n,
-            Err(_) => return Vec::new(),
+            Err(err) => {
+                self.unavailable(err);
+                return Vec::new();
+            }
         };
 
         let mut out = Vec::with_capacity(count as usize);
@@ -67,7 +121,21 @@ impl GpuCollector {
             let enc_util = dev.encoder_utilization().ok().map(|u| u.utilization as f32);
             let dec_util = dev.decoder_utilization().ok().map(|u| u.utilization as f32);
             let mem = dev.memory_info().ok();
-            let temp_c = dev.temperature(TemperatureSensor::Gpu).ok().map(|t| t as f32);
+            let temp_c = dev
+                .temperature(TemperatureSensor::Gpu)
+                .ok()
+                .map(|t| t as f32);
+            let memory_temp_c = dev
+                .field_values_for(&[FieldId(NVML_FI_DEV_MEMORY_TEMP)])
+                .ok()
+                .and_then(|mut fields| fields.pop()?.ok()?.value.ok())
+                .map(|v| match v {
+                    SampleValue::U32(t) => t as f32,
+                    SampleValue::U64(t) => t as f32,
+                    SampleValue::I64(t) => t as f32,
+                    SampleValue::F64(t) => t as f32,
+                })
+                .filter(|&t| t > 0.0 && t < 150.0);
             let power_w = dev
                 .power_usage()
                 .ok()
@@ -157,6 +225,7 @@ impl GpuCollector {
                     .map(|m| ((m.total as f64 / 1_048_576.0) * 10.0).round() / 10.0)
                     .unwrap_or(0.0) as f32,
                 temp_c,
+                memory_temp_c,
                 power_w,
                 power_limit_w,
                 fan_pct,
@@ -171,6 +240,44 @@ impl GpuCollector {
 
         out
     }
+}
+
+fn kernel_version() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let text = std::fs::read_to_string("/sys/module/nvidia/version").ok()?;
+    let version = text.trim();
+    (version.contains('.') && version.split('.').all(|v| v.parse::<u32>().is_ok()))
+        .then(|| version.to_owned())
+}
+
+fn inventory(dir: &std::path::Path) -> Vec<GpuIdentity> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut devices: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let text = std::fs::read_to_string(entry.path().join("information")).ok()?;
+            let field = |key: &str| {
+                text.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    (k.trim() == key).then(|| v.trim())
+                })
+            };
+            Some(GpuIdentity {
+                name: field("Model").unwrap_or("NVIDIA GPU").to_string(),
+                pci_bus_id: entry.file_name().into_string().ok()?,
+                uuid: field("GPU UUID")
+                    .filter(|v| v.starts_with("GPU-"))
+                    .map(str::to_owned),
+                minor: field("Device Minor").and_then(|s| s.parse().ok()),
+            })
+        })
+        .collect();
+    devices.sort_by(|a, b| a.pci_bus_id.cmp(&b.pci_bus_id));
+    devices
 }
 
 fn is_windows_shell_noise(name: &str) -> bool {
@@ -263,4 +370,20 @@ fn decode_throttle(mask: ThrottleReasons) -> Vec<String> {
         out.push("hw_slowdown".into());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mismatch_is_retried_without_reinitializing_on_every_sample() {
+        let mut gpu = GpuCollector::new();
+        gpu.unavailable(NvmlError::LibRmVersionMismatch);
+        let retry = gpu.retry_at.unwrap();
+        assert!(retry > Instant::now());
+        assert!(gpu.collect(&HashMap::new()).is_empty());
+        assert_eq!(gpu.retry_at, Some(retry));
+        assert_eq!(gpu.fallback.unwrap(), GpuFallbackKind::DriverMismatch);
+    }
 }

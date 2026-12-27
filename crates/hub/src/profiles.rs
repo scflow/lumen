@@ -80,6 +80,16 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
     for (host, section) in legacy {
         switch(&tx, &host, &section, true)?;
     }
+    // Add the new preset to existing copies, without filling an empty custom
+    // profile or overriding a user who already disabled the driver warning.
+    let missing_driver: Vec<String> = tx.prepare(
+        "SELECT DISTINCT host_id FROM alert_rules
+         WHERE host_id!='*' AND id LIKE 'builtin-%@%'
+         EXCEPT SELECT host_id FROM alert_rules WHERE metric='gpu_driver'",
+    )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for host in missing_driver {
+        copy_rule(&tx, "builtin-gpu_driver", &host)?;
+    }
     tx.commit()?;
     Ok(())
 }

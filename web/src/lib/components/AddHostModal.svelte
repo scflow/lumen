@@ -33,7 +33,7 @@
 
   let mode = $derived(store.addHostTab);
   let hostModes = $derived([
-    { value: 'config', label: i18n.t('hosts.mode_config') },
+    { value: 'config', label: store.sshAutoSync ? i18n.t('hosts.sync') : i18n.t('hosts.mode_config') },
     { value: 'ssh', label: i18n.t('hosts.mode_ssh') },
     { value: 'agent', label: i18n.t('hosts.mode_agent') },
   ] as const);
@@ -284,7 +284,7 @@
                 {discovery?.config_path ?? '~/.ssh/config'}
               </span>
               <div class="flex shrink-0 items-center gap-2">
-                {#if (discovery?.entries.length ?? 0) > 0}
+                {#if !store.sshAutoSync && (discovery?.entries.length ?? 0) > 0}
                   <button
                     type="button"
                     onclick={() => selectAllImportable(true)}
@@ -312,7 +312,7 @@
             </div>
 
             <p class="text-xs leading-relaxed text-[var(--ink-secondary)]">
-              {i18n.t('hosts.config_tip')}
+              {store.sshAutoSync ? i18n.t('hosts.sync_tip') : i18n.t('hosts.config_tip')}
             </p>
 
             {#if loadingConfig}
@@ -331,14 +331,15 @@
             {:else}
               <div class="max-h-60 divide-y divide-[var(--border)] overflow-y-auto rounded-[10px] border border-[var(--border)]">
                 {#each discovery.entries as c}
-                  {@const disabled = c.already_added || !!c.skip_reason}
+                  {@const disabled = store.sshAutoSync || c.already_added || !!c.skip_reason}
                   <label
                     class="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition"
-                    class:opacity-55={disabled}
+                    class:opacity-55={store.sshAutoSync ? !!c.skip_reason : disabled}
                     class:cursor-pointer={!disabled}
                     class:hover:bg-[var(--surface-muted)]={!disabled}
                   >
                     <div class="flex min-w-0 items-center gap-2.5">
+                      {#if !store.sshAutoSync}
                       <input
                         type="checkbox"
                         {disabled}
@@ -351,6 +352,7 @@
                         }}
                         class="h-3.5 w-3.5 accent-[var(--accent)]"
                       />
+                      {/if}
                       <div class="min-w-0">
                         <div class="flex items-center gap-1.5">
                           <span class="font-semibold text-[var(--ink)]">{c.alias}</span>
@@ -364,7 +366,9 @@
                       </div>
                     </div>
                     <div class="shrink-0">
-                      {#if c.already_added}
+                      {#if store.sshAutoSync && !c.skip_reason && !c.already_added}
+                        <span class="tag tag-neutral">{i18n.t('hosts.sync_pending')}</span>
+                      {:else if c.already_added}
                         <span class="tag tag-ok">{i18n.t('hosts.config_added')}</span>
                       {:else if c.skip_reason}
                         <span class="tag tag-neutral">{c.skip_reason}</span>
@@ -411,6 +415,7 @@
               <button type="button" onclick={close} class="btn-ghost">
                 {i18n.t('common.cancel')}
               </button>
+              {#if !store.sshAutoSync}
               <button
                 type="button"
                 disabled={importing || selectedAliases.length === 0}
@@ -422,6 +427,7 @@
                 {/if}
                 {i18n.t('hosts.config_submit')} ({selectedAliases.length})
               </button>
+              {/if}
             </div>
           </div>
         {:else}

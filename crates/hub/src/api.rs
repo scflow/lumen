@@ -1,7 +1,7 @@
 //! Axum REST API, multiplexed SSE stream, container log streamer, and embedded Svelte SPA.
 
 use crate::storage::PendingSample;
-use crate::{AppState, notifications};
+use crate::{AppState, auth, notifications};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -28,9 +28,9 @@ use tower_http::cors::CorsLayer;
 #[folder = "../../web/dist"]
 struct WebAssets;
 
-pub fn router(state: Arc<AppState>) -> Router {
+pub fn router(state: Arc<AppState>, local_only: bool) -> Router {
+    let protected = state.auth.is_some();
     let api = Router::new()
-        .route("/healthz", get(healthz))
         .route("/api/v1/fleet", get(get_fleet))
         .route("/api/v1/updates/latest", get(crate::updates::latest))
         .route("/api/v1/hosts", get(list_hosts).post(create_host))
@@ -39,7 +39,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/hosts/import-ssh-config", post(import_ssh_config))
         .route("/api/v1/hosts/{id}", delete(delete_host))
         .route("/api/v1/hosts/{id}/snapshot", get(get_host_snapshot))
+        .route("/api/v1/hosts/{id}/hardware", get(get_hardware))
         .route("/api/v1/hosts/{id}/history", get(get_host_history))
+        .route("/api/v1/hosts/{id}/temperatures", get(get_temperatures))
+        .route("/api/v1/hosts/{id}/gpu-memory", post(host_gpu_memory))
         .route("/api/v1/hosts/{id}/disk-scan", get(host_disk_scan))
         .route(
             "/api/v1/hosts/{host_id}/containers/{id}/{action}",
@@ -92,26 +95,52 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(get_desktop_zoom).post(set_desktop_zoom),
         )
         .route("/api/v1/desktop/theme", post(set_desktop_theme))
+        .route("/api/v1/auth/password", post(auth::change).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth::require_session))
+        // Explicitly public entry points. Agent ingestion has independent Bearer authentication.
+        .route("/healthz", get(healthz))
+        .route("/api/v1/auth/session", get(auth::status))
+        .route("/api/v1/auth/setup", post(auth::setup).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route("/api/v1/auth/login", post(auth::login).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route("/api/v1/auth/logout", post(auth::logout))
         .route("/api/v1/ingest", post(agent_ingest))
         .with_state(state);
 
-    Router::new()
+    let app = Router::new()
         .merge(api)
         .fallback(serve_spa)
-        .layer(axum::middleware::from_fn(guard_alert_settings))
-        .layer(CorsLayer::permissive())
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new());
+    if local_only {
+        app.layer(axum::middleware::from_fn(guard_browser_requests::<true, true>))
+    } else if protected {
+        app.layer(axum::middleware::from_fn(guard_browser_requests::<false, true>))
+    } else {
+        app.layer(axum::middleware::from_fn(guard_browser_requests::<false, false>))
+            .layer(CorsLayer::permissive())
+    }
 }
 
-// Alert settings can cause outbound messages. Reject cross-site browser requests
-// even when the rest of the public telemetry API permits CORS.
-async fn guard_alert_settings(
+// The loopback server may be reached through a local SSH forward. Don't expose
+// its management API to unrelated pages opened in the same browser.
+async fn guard_browser_requests<const LOCAL_ONLY: bool, const SAME_ORIGIN: bool>(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let path = req.uri().path();
-    if path.starts_with("/api/v1/notifications") || path.starts_with("/api/v1/alerts") {
-        let headers = req.headers();
+    let headers = req.headers();
+    if LOCAL_ONLY {
+        let host = headers.get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.parse::<axum::http::uri::Authority>().ok());
+        if !host.is_some_and(|h| h.host().eq_ignore_ascii_case("localhost")
+            || h.host() == "[::1]"
+            || h.host().parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    if SAME_ORIGIN || path.starts_with("/api/v1/notifications") || path.starts_with("/api/v1/alerts")
+        || path.ends_with("/gpu-memory")
+    {
         if let Some(origin) = headers.get(header::ORIGIN) {
             let authority = origin
                 .to_str()
@@ -125,7 +154,15 @@ async fn guard_alert_settings(
             }
         }
     }
-    next.run(req).await
+    let private = path.starts_with("/api/");
+    let mut response = next.run(req).await;
+    if private {
+        response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    }
+    if SAME_ORIGIN {
+        response.headers_mut().insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    }
+    response
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -208,6 +245,13 @@ async fn get_fleet(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     })
 }
 
+async fn get_hardware(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.alerts.hardware(&id) {
+        Ok(report) => Json(report).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn get_host_snapshot(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     match state.ring.latest(&id) {
         Some(snap) => Json(snap).into_response(),
@@ -227,6 +271,19 @@ struct HistoryParams {
 
 fn default_range() -> String {
     "1h".to_string()
+}
+
+async fn get_temperatures(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<HistoryParams>,
+) -> Response {
+    let hot = state.ring.temperatures(&id);
+    let storage = state.storage.clone();
+    match tokio::task::spawn_blocking(move || storage.query_temperatures(&id, &q.range, &hot)).await {
+        Ok(Ok(history)) => Json(history).into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn get_host_history(
@@ -359,7 +416,7 @@ async fn container_logs_stream(
 }
 
 fn resolve_ssh_host(state: &AppState, host_id: &str) -> Result<HostRecord, Response> {
-    let list = state.storage.list_hosts().unwrap_or_default();
+    let list = state.list_hosts().unwrap_or_default();
     let Some(rec) = list.into_iter().find(|h| h.id == host_id) else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -375,6 +432,46 @@ fn resolve_ssh_host(state: &AppState, host_id: &str) -> Result<HostRecord, Respo
             .into_response());
     }
     Ok(rec)
+}
+
+// CUDA needs a context. Keep it out of background polling and never mix a
+// manual reading with historical samples or NVML alert thresholds.
+async fn host_gpu_memory(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let host = match resolve_ssh_host(&state, &id) {
+        Ok(host) => host,
+        Err(resp) => return resp,
+    };
+    let Some(fallback) = state.ring.latest(&id).and_then(|s| s.gpu_fallback) else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    if fallback.kind == lumen_core::GpuFallbackKind::MatchedNvml
+        || !fallback.devices.iter().any(|d| d.uuid.is_some())
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
+    static QUERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(_permit) = QUERY.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let query = crate::ssh_poller::remote_cuda_memory(&host);
+    let Some(result) = state.shutdown.run_until_cancelled(query).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(mut readings) = result else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    readings.retain(|uuid, mem| {
+        mem.total_bytes > 0
+            && mem.free_bytes <= mem.total_bytes
+            && fallback
+                .devices
+                .iter()
+                .any(|d| d.uuid.as_ref() == Some(uuid))
+    });
+    Json(json!({ "at_ms": Utc::now().timestamp_millis(), "readings": readings })).into_response()
 }
 
 async fn host_container_action(
@@ -590,8 +687,13 @@ async fn run_disk_scan(
 // ── Hosts Registry ───────────────────────────────────────────────────────────
 
 async fn list_hosts(State(state): State<Arc<AppState>>) -> Response {
-    match state.storage.list_hosts() {
-        Ok(hosts) => Json(json!({ "hosts": hosts })).into_response(),
+    match state.list_hosts() {
+        Ok(hosts) => {
+            let synced: Vec<_> = hosts.iter().filter(|h| state.synced(&h.id)).map(|h| &h.id).collect();
+            Json(json!({
+                "hosts": hosts, "ssh_auto_sync": state.ssh_sync.is_some(), "synced_ids": synced
+            })).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -642,6 +744,9 @@ async fn create_host(
         .id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| slugify(&req.name));
+    if state.synced(&id) {
+        return managed_alias_error();
+    }
     if id == "local" {
         return (
             StatusCode::BAD_REQUEST,
@@ -694,7 +799,7 @@ async fn test_host(State(state): State<Arc<AppState>>, Json(req): Json<TestHostR
 }
 
 async fn discover_ssh_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let existing = state.storage.list_hosts().unwrap_or_default();
+    let existing = state.list_hosts().unwrap_or_default();
     let discovery = crate::ssh_config::discover_ssh_config(&existing);
     Json(discovery)
 }
@@ -709,6 +814,9 @@ async fn import_ssh_config(
     State(state): State<Arc<AppState>>,
     body: Option<Json<ImportSshConfigReq>>,
 ) -> impl IntoResponse {
+    if state.ssh_sync.is_some() {
+        return managed_alias_error();
+    }
     let requested: Option<std::collections::HashSet<String>> = body
         .and_then(|Json(req)| req.aliases)
         .filter(|v| !v.is_empty())
@@ -849,10 +957,19 @@ async fn import_ssh_config(
         skipped,
         already_exists,
         items,
-    })
+    }).into_response()
+}
+
+fn managed_alias_error() -> Response {
+    (StatusCode::CONFLICT, Json(json!({
+        "error": "Automatic SSH sync is enabled. Edit the service account's SSH config."
+    }))).into_response()
 }
 
 async fn delete_host(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if state.synced(&id) {
+        return managed_alias_error();
+    }
     if id == "local" {
         return (
             StatusCode::BAD_REQUEST,
@@ -1117,6 +1234,9 @@ async fn agent_ingest(
     headers: HeaderMap,
     Json(payload): Json<AgentIngestPayload>,
 ) -> Response {
+    if state.auth.is_some() && state.agent_token.is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Some(expected) = &state.agent_token {
         let auth = headers
             .get(header::AUTHORIZATION)
@@ -1131,8 +1251,11 @@ async fn agent_ingest(
         }
     }
 
-    let snap = payload.snapshot;
+    let mut snap = payload.snapshot;
     let host_id = snap.host_id.clone();
+    if state.synced(&host_id) {
+        return managed_alias_error();
+    }
 
     // Auto-register agent host on first push so onboarding is literally one command
     let rec = HostRecord {
@@ -1149,6 +1272,7 @@ async fn agent_ingest(
     state.ring.ensure_host(&rec);
 
     let pending = PendingSample {
+        temperatures: state.ring.record_temperatures(&mut snap),
         host_id: host_id.clone(),
         point: snap.to_metric_point(),
         disk_points: snap.to_disk_io_points(),

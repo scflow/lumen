@@ -17,9 +17,11 @@
     {key:'first_online',icon:Plug,title:tr('主机首次上线','First connection'),hint:tr('新接入的远程主机首次采集成功','First sample from a new remote host')},
     {key:'reboot',icon:RotateCcw,title:tr('主机重启','Host reboot'),hint:tr('启动标识变化或运行时间明显回退','Boot ID change or uptime reset')},
     {key:'kernel_event',icon:ScrollText,title:tr('Linux 内核异常','Linux kernel events'),hint:tr('Linux SSH · 磁盘、内核、OOM、PCIe 与 GPU Xid','Linux SSH · disk, kernel, OOM, PCIe and GPU Xid')},
+    {key:'hardware_fault',icon:Microchip,title:tr('硬件状态异常','Hardware fault'),hint:tr('连续两次清单确认设备、驱动绑定或链路异常。仅版本变化不告警。','Two inventories confirm a device, driver binding or link fault. Version changes alone stay in the timeline.')},
     {key:'root_readonly',icon:HardDrive,title:tr('根分区转为只读','Read-only root'),hint:tr('Linux 根分区从可写变为只读','Linux root mount changes from writable to read-only')},
     {key:'disk_latency',icon:Activity,title:tr('磁盘读写延迟','Disk I/O latency'),hint:tr('物理磁盘读写延迟较高值','Higher of read and write latency per physical disk')},
     {key:'gpu_missing',icon:Microchip,title:tr('GPU 不可见','GPU missing'),hint:tr('已识别的显卡不再可见，按 UUID 跟踪','Previously seen GPU missing by UUID')},
+    {key:'gpu_driver',icon:Microchip,title:tr('GPU 驱动异常','GPU driver issue'),hint:tr('默认 NVML 异常或版本不匹配。使用兼容库时保持告警','Default NVML failure or driver mismatch. Stays active during fallback.')},
     {key:'docker_exit',icon:CircleStop,title:tr('容器异常退出','Container exit'),hint:tr('运行中的容器以非零退出码停止','Running container stops with a non-zero exit code')},
     {key:'docker_restarting',icon:RefreshCw,title:tr('容器持续重启','Container restarting'),hint:tr('容器持续处于 restarting 状态','Container stays in restarting state')},
     {key:'collection',icon:Activity,title:tr('采集异常','Collection failure'),hint:tr('主机在线，整轮或分项采集失败','Online with failed or timed-out probes')},
@@ -39,8 +41,8 @@
   let clearWebhook=$state(false);
   let busy=$state(false);
   let error=$state('');
-  const instant=(metric:string)=>['reboot','first_online','kernel_event','docker_exit'].includes(metric);
-  const binary=(metric:string)=>instant(metric)||['offline','collection','docker_unhealthy','gpu_thermal','root_readonly','gpu_missing','docker_restarting'].includes(metric);
+  const instant=(metric:string)=>['reboot','first_online','kernel_event','hardware_fault','docker_exit'].includes(metric);
+  const binary=(metric:string)=>instant(metric)||['offline','collection','docker_unhealthy','gpu_thermal','root_readonly','gpu_missing','gpu_driver','docker_restarting'].includes(metric);
   const builtIn=(r:AlertRule)=>r.id.startsWith('builtin-');
   const unit=(m:string)=>m==='gpu_temp_c'?' °C':m==='disk_latency'?' ms':'%';
   const owner=$derived(store.monitorOwner('rules'));
@@ -50,9 +52,9 @@
   const groups=$derived([
     {title:tr('自定义规则','Custom rules'), rules:rules.filter(r=>!builtIn(r))},
     ...[
-      {title:tr('主机与系统','Host & system'),keys:['offline','first_online','reboot','collection','kernel_event']},
+      {title:tr('主机与系统','Host & system'),keys:['offline','first_online','reboot','collection','hardware_fault','kernel_event']},
       {title:tr('处理器、内存与磁盘','CPU, memory & disks'),keys:['cpu_pct','mem_pct','disk_pct','root_readonly','disk_latency']},
-      {title:tr('显卡','GPU'),keys:['gpu_missing','gpu_thermal','gpu_temp_c','vram_pct','gpu_util_pct']},
+      {title:tr('显卡','GPU'),keys:['gpu_driver','gpu_missing','gpu_thermal','gpu_temp_c','vram_pct','gpu_util_pct']},
       {title:tr('容器','Containers'),keys:['docker_exit','docker_restarting','docker_unhealthy']},
     ].map(g=>({title:g.title,rules:rules.filter(r=>builtIn(r)&&g.keys.includes(r.metric)).sort((a,b)=>g.keys.indexOf(a.metric)-g.keys.indexOf(b.metric))}))
   ]);

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Box, Cpu, HardDrive, MemoryStick, Network } from 'lucide-svelte';
   import Sparkline from '../components/Sparkline.svelte';
+  import GpuFallbackPanel from '../components/GpuFallbackPanel.svelte';
   import { fmtBytes, fmtSpeed, fmtUptime, fmtVram, sevColor } from '../format';
   import { i18n } from '../i18n.svelte';
   import { store } from '../store.svelte';
@@ -132,9 +133,12 @@
     {#if snap.gpus.length > 0}
       <section class="card overflow-hidden">
         <div class="card-header">
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-[13.5px] font-semibold text-[var(--ink)]">{i18n.t('overview.gpus')}</h2>
             <span class="tag tag-neutral num">{snap.gpus.length}</span>
+            {#if snap.gpu_fallback?.kind === 'matched_nvml'}
+              <span class="tag tag-warn">{i18n.t('gpu.compatible')}</span>
+            {/if}
             {#if snap.gpus[0]?.driver_version}
               <span class="mono text-xs text-[var(--ink-muted)]">
                 Driver {snap.gpus[0].driver_version}
@@ -209,6 +213,8 @@
           {/each}
         </div>
       </section>
+    {:else if snap.gpu_fallback}
+      <GpuFallbackPanel fallback={snap.gpu_fallback} />
     {/if}
 
     <!-- Row 3: Top Processes (htop preview) + Containers -->

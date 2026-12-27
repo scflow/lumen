@@ -3,7 +3,7 @@ use crate::diagnostics::{Changes, KernelBatch, Observation, Observations, failed
 use crate::{AppState, notifications, storage::Storage};
 use chrono::Utc;
 use lumen_core::{
-    AlertEvent, AlertRule, CollectionIssue, CollectionSource, HostMode, HostSnapshot, HostSummary,
+    AlertEvent, AlertRule, CollectionIssue, CollectionSource, GpuFallbackKind, HostMode, HostSnapshot, HostSummary,
     StreamEvent,
 };
 use std::{
@@ -21,8 +21,10 @@ pub const PRESETS: &[(&str, &str, f32, u32, &str, bool)] = &[
     ("reboot", "主机重启", 1., 0, "warn", true),
     ("collection", "采集异常", 1., 30, "warn", true),
     ("kernel_event", "Linux 内核异常", 1., 0, "crit", false),
+    ("hardware_fault", "硬件状态异常", 1., 0, "warn", true),
     ("root_readonly", "根分区转为只读", 1., 0, "crit", true),
     ("gpu_missing", "GPU 不可见", 1., 30, "crit", true),
+    ("gpu_driver", "GPU 驱动异常", 1., 0, "warn", true),
     ("docker_exit", "容器异常退出", 1., 0, "warn", true),
     ("docker_restarting", "容器持续重启", 1., 60, "warn", true),
     ("disk_latency", "磁盘读写延迟过高", 100., 60, "warn", false),
@@ -46,7 +48,7 @@ pub const PRESETS: &[(&str, &str, f32, u32, &str, bool)] = &[
 pub fn instantaneous(metric: &str) -> bool {
     matches!(
         metric,
-        "reboot" | "first_online" | "docker_exit" | "kernel_event"
+        "reboot" | "first_online" | "docker_exit" | "kernel_event" | "hardware_fault"
     )
 }
 
@@ -59,6 +61,7 @@ pub fn binary(metric: &str) -> bool {
                 | "docker_unhealthy"
                 | "gpu_thermal"
                 | "gpu_missing"
+                | "gpu_driver"
                 | "root_readonly"
                 | "docker_restarting"
         )
@@ -172,7 +175,7 @@ impl AlertEngine {
         else {
             return vec![];
         };
-        let mut events = self.check(&snap.host_id, rules, None, false, snap.at_ms, |r| {
+        let mut events = self.check(&snap.host_id, rules, None, false, Some(snap), |r| {
             readings(snap, &changes, &r.metric)
         });
         events.extend(self.report(&snap.host_id, rules, changes.events));
@@ -181,6 +184,10 @@ impl AlertEngine {
 
     pub(crate) fn journal_status(&self) -> serde_json::Value {
         serde_json::json!(self.observations.lock().unwrap().journal)
+    }
+
+    pub(crate) fn hardware(&self, host: &str) -> anyhow::Result<serde_json::Value> {
+        self.observations.lock().unwrap().hardware.report(&self.storage, host)
     }
 
     pub(crate) fn retire_missing_gpu(&self, id: i64) -> anyhow::Result<()> {
@@ -289,7 +296,7 @@ impl AlertEngine {
                         )
                 )
             });
-        self.check(&h.id, rules, Some(h), complete, h.last_seen_ms, |r| {
+        self.check(&h.id, rules, Some(h), complete, None, |r| {
             if r.metric == "offline" {
                 // The configured duration is measured from the last contact, not from
                 // the point when the dashboard first switches to offline.
@@ -319,9 +326,10 @@ impl AlertEngine {
         rules: &[AlertRule],
         health: Option<&HostSummary>,
         complete: bool,
-        sample_id: i64,
+        snapshot: Option<&HostSnapshot>,
         readings: impl Fn(&AlertRule) -> Vec<(String, f32)>,
     ) -> Vec<AlertEvent> {
+        let sample_id = snapshot.map_or_else(|| health.map_or(0, |h| h.last_seen_ms), |s| s.at_ms);
         let now = Instant::now();
         let ts = Utc::now().timestamp();
         let mut map = self.states.lock().unwrap();
@@ -340,10 +348,13 @@ impl AlertEngine {
                     continue;
                 }
                 state.since = None;
-                if !(rule.metric == "collection" && complete) {
+                // A working fallback is not evidence that the default GPU probe recovered.
+                let recovered = rule.metric == "collection" && complete
+                    && !(subject == "GPU" && health.is_some_and(|h| h.gpu_fallback_kind.is_some()));
+                if !recovered {
                     state.recovering = None;
                 }
-                if rule.metric == "collection" && state.firing.is_some() && complete {
+                if recovered && state.firing.is_some() {
                     values.push((subject.clone(), 0.));
                 }
             }
@@ -410,7 +421,18 @@ impl AlertEngine {
                             "原有显卡未出现在设备清单中，请检查驱动和硬件".into()
                         }
                         ("gpu_missing", false) => "已重新识别原显卡".into(),
+                        ("gpu_driver", true) => driver_warning(snapshot),
+                        ("gpu_driver", false) => "默认 NVML 已连续两次正常读取 GPU，驱动告警解除".into(),
                         ("docker_restarting", false) => "容器已恢复运行".into(),
+                        ("collection", true)
+                            if subject == "GPU"
+                                && health.is_some_and(|h| {
+                                    h.gpu_fallback_kind
+                                        == Some(lumen_core::GpuFallbackKind::DriverMismatch)
+                                }) =>
+                        {
+                            "NVIDIA 内核驱动与 NVML 版本不匹配，GPU 实时指标不可用，主机在线".into()
+                        }
                         ("collection", true) => {
                             let timeout = health.is_some_and(|h| {
                                 h.collection_issues.iter().any(|&i| {
@@ -491,6 +513,25 @@ fn source_name(issue: CollectionIssue) -> &'static str {
     }
 }
 
+fn driver_warning(snapshot: Option<&HostSnapshot>) -> String {
+    let Some((s, f)) = snapshot.and_then(|s| Some((s, s.gpu_fallback.as_ref()?))) else {
+        return "默认 NVML 异常".into();
+    };
+    let versions = match (&f.kernel_version, &f.library_version) {
+        (Some(k), Some(v)) if [k, v].iter().all(|n| n.len() <= 40 &&
+            n.bytes().all(|b| b.is_ascii_digit() || b == b'.')) => format!("（内核 {k}，默认 NVML {v}）"),
+        _ => String::new(),
+    };
+    match f.kind {
+        GpuFallbackKind::MatchedNvml if !s.gpus.is_empty() =>
+            format!("NVIDIA 驱动版本不匹配{versions}，正通过兼容 NVML 继续监控，仍需修复驱动"),
+        GpuFallbackKind::MatchedNvml | GpuFallbackKind::DriverMismatch =>
+            format!("NVIDIA 驱动版本不匹配{versions}，请检查内核驱动和默认 NVML"),
+        GpuFallbackKind::NvmlUnavailable =>
+            format!("默认 NVML 不可用{versions}，请检查驱动、库和设备访问权限"),
+    }
+}
+
 fn readings(s: &HostSnapshot, changes: &Changes, metric: &str) -> Vec<(String, f32)> {
     match metric {
         "cpu_pct" => vec![(String::new(), s.cpu.usage_pct)],
@@ -500,6 +541,12 @@ fn readings(s: &HostSnapshot, changes: &Changes, metric: &str) -> Vec<(String, f
             .map(|ro| vec![("/".into(), ro as u8 as f32)])
             .unwrap_or_default(),
         "gpu_missing" => changes.missing.clone(),
+        // Use one stable incident across fallback modes. An incomplete sample or
+        // an empty inventory cannot confirm that the native driver works again.
+        "gpu_driver" if s.gpu_fallback.is_some() => vec![("NVML".into(), 1.)],
+        "gpu_driver" if !failed(s, CollectionSource::Gpu) && !s.gpus.is_empty() =>
+            vec![("NVML".into(), 0.)],
+        "gpu_driver" => vec![],
         "disk_latency"
             if s.disk_io.available
                 && !s.disk_io.warming_up
@@ -710,6 +757,19 @@ mod tests {
         assert_eq!(recovered.len(), 2);
         assert!(recovered.iter().all(|e| e.severity == "resolved"));
         assert!(storage.list_alert_events(true)?.is_empty());
+        host.gpu_fallback_kind = Some(lumen_core::GpuFallbackKind::DriverMismatch);
+        host.collection_issues = vec![CollectionIssue::Failed(CollectionSource::Gpu)];
+        let mismatch = engine.health(&host, &rules, 98_000);
+        assert_eq!(mismatch.len(), 1);
+        assert_eq!(mismatch[0].subject, "GPU");
+        assert!(mismatch[0].message.contains("NVML"));
+        host.gpu_fallback_kind = Some(GpuFallbackKind::MatchedNvml);
+        host.collection_issues.clear();
+        for ts in [99_000, 100_000] {
+            host.last_seen_ms = ts;
+            assert!(engine.health(&host, &rules, ts).is_empty());
+        }
+        assert_eq!(storage.list_alert_events(true)?.len(), 1);
         drop(engine);
         drop(storage);
         std::fs::remove_dir_all(path)?;

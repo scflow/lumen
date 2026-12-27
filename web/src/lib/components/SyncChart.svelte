@@ -1,12 +1,13 @@
 <script lang="ts">
   import uPlot from 'uplot';
-  import { untrack } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import { chartColor, fmtSpeed, timeTicks } from '../format';
   import { i18n } from '../i18n.svelte';
   import { store } from '../store.svelte';
 
   export interface SeriesSpec {
     label: string;
+    hoverLabels?: (string | null)[];
     data: (number | null)[];
     current?: number | null;
     stroke: string;
@@ -23,6 +24,9 @@
     height = 210,
     yMax,
     syncKey = 'lumen-sync',
+    summary,
+    showLegend = true,
+    isolatedPoints = false,
   }: {
     title: string;
     subtitle?: string;
@@ -31,6 +35,9 @@
     height?: number;
     yMax?: number;
     syncKey?: string;
+    summary?: Snippet;
+    showLegend?: boolean;
+    isolatedPoints?: boolean;
   } = $props();
 
   let hostEl: HTMLDivElement | null = $state(null);
@@ -124,7 +131,17 @@
           width: 1.65,
           dash: s.dash,
           fill: s.fill ? chartColor(styles, s.fill) : undefined,
-          points: { show: false },
+          points: isolatedPoints ? {
+            show: true, size: 5,
+            filter: (u: uPlot, index: number) => {
+              const data = u.data[index];
+              const points: number[] = [];
+              for (let j = 0; j < data.length; j++) {
+                if (data[j] != null && data[j - 1] == null && data[j + 1] == null) points.push(j);
+              }
+              return points;
+            },
+          } : { show: false },
           spanGaps: false,
         })),
       ],
@@ -178,7 +195,7 @@
     if (idx < 0 || idx >= timestamps.length) return null;
     const rows = series
       .map((s, i) => ({
-        label: s.label,
+        label: s.hoverLabels?.[idx] ?? s.label,
         stroke: s.stroke,
         val: hiddenIdx[i] ? null : (s.data[idx] ?? null),
         unit: s.unit,
@@ -204,6 +221,7 @@
         <p class="mt-0.5 text-xs text-[var(--ink-muted)]">{subtitle}</p>
       {/if}
     </div>
+    {#if showLegend}
     <div class="chart-legend">
       {#each series as s, i}
         {@const muted = Boolean(hiddenIdx[i])}
@@ -222,8 +240,10 @@
         </button>
       {/each}
     </div>
+    {/if}
   </div>
 
+  {#if summary}{@render summary()}{/if}
   <!-- Fixed-height container + floating tooltip eliminates ALL hover layout shift -->
   <div class="chart-body">
     <div class="relative w-full" style="height:{height}px">

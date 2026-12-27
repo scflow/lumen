@@ -7,7 +7,7 @@
   import type { TabId, TimeRange } from '../types';
 
   let dialog: HTMLDialogElement;
-  const views: TabId[] = ['overview', 'compute', 'storage', 'diskio', 'network', 'gpu', 'containers', 'hosts'];
+  const views: TabId[] = ['overview', 'compute', 'storage', 'diskio', 'network', 'gpu', 'temperature', 'hardware', 'containers', 'hosts'];
   const ranges: TimeRange[] = ['15m', '1h', '6h', '24h', '7d'];
 
   function icon(path: string) {

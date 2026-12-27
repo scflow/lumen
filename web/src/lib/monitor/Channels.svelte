@@ -478,13 +478,13 @@
               {@const grouped=kind==='feishu'&&draft.host_id==='*'}
               <div class="chat-samples" class:cards={kind==='feishu'}>
                 <div class="example offline">
-                  <strong>{node}{grouped?tr('、node-02',', node-02'):''} {tr('失联 1分钟','offline for 1 min')}</strong>
-                  <p>{tr('严重 · SSH 未响应','Critical · No SSH response')} · 16:42:45</p>
+                  <strong>{node}{grouped?tr('、node-02',', node-02'):''} {tr('失联 1 分钟','offline for 1 min')}</strong>
+                  <p>{kind==='telegram'?tr('严重　','Critical  '):''}16:42:45 {tr('SSH 未响应','No SSH response')}</p>
                 </div>
                 {#if draft.resolved}
                   <div class="example online">
-                    <strong>{node} {tr('已上线 · 失联 9分28秒','back online · offline for 9m 28s')}</strong>
-                    <p>{tr('SSH 连续两次响应正常','Two SSH checks passed')} · 16:41:45–16:51:13</p>
+                    <strong>{node} {tr('已恢复，离线了 9 分 28 秒','back online after 9 min 28 s')}</strong>
+                    <p>{tr('SSH 连续两次响应正常，失联时段 16:41:45–16:51:13','Two SSH checks passed. Offline from 16:41:45 to 16:51:13.')}</p>
                   </div>
                 {/if}
               </div>
@@ -510,8 +510,8 @@
           <p>{kind==='webhook'?
             tr('点击「发送测试」会向接收地址发送真实请求，可能触发下游操作。使用 n8n 时，在 Executions 中查看最新执行及 body.text。',
               'Send test makes a real request and may trigger downstream actions. In n8n, open Executions and check body.text in the latest run.'):
-            tr(`点击「发送测试」会发送一条真实消息。请在目标会话确认收到「${draft.name} · 测试通知」。`,
-              `Send test sends a real message. Look for “${draft.name} · 测试通知” in the destination chat.`)}</p>
+            tr(`点击「发送测试」会发送一条真实消息。请在目标会话确认收到「${draft.name} 测试通知」。`,
+              `Send test sends a real message. Look for “${draft.name} 测试通知” in the destination chat.`)}</p>
           <p class="monitor-note">{tr('也可稍后在「通知渠道」中测试，在「通知 → 发送记录」查看结果。',
             'You can finish now and test later from Notifications. Delivery history is available there too.')}</p>
         {/if}

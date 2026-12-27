@@ -1,6 +1,8 @@
 //! Lumen Hub CLI / Docker server entrypoint.
 
-use lumen_hub::{start_hub, HubConfig};
+use anyhow::Context;
+use lumen_hub::{HubConfig, start_hub};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use tracing::info;
 
@@ -13,12 +15,23 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    let auth_required = match std::env::var("LUMEN_AUTH_REQUIRED").as_deref() {
+        Ok("1" | "true") => true,
+        Ok("0" | "false") | Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("Invalid LUMEN_AUTH_REQUIRED, use 0 or 1"),
+    };
     let cfg = HubConfig {
-        bind_ip: [0, 0, 0, 0],
+        auth_required,
+        bind_ip: match std::env::var("LUMEN_BIND_IP") {
+            Ok(ip) => ip.parse::<Ipv4Addr>().context("Invalid LUMEN_BIND_IP")?.octets(),
+            Err(std::env::VarError::NotPresent) => Ipv4Addr::UNSPECIFIED.octets(),
+            Err(err) => return Err(err.into()),
+        },
         port: env_parse("LUMEN_PORT", 9800),
         fallback_ports: false,
-        mcp_port: env_parse("LUMEN_MCP_PORT", 9810),
+        mcp_port: env_parse("LUMEN_MCP_PORT", if auth_required { 0 } else { 9810 }),
         sample_secs: env_parse("LUMEN_SAMPLE_SECS", 2).max(1),
+        flush_secs: env_parse("LUMEN_FLUSH_SECS", 5),
         ssh_interval_secs: env_parse("LUMEN_SSH_INTERVAL_SECS", 8).max(3),
         retention_days: env_parse("LUMEN_RETENTION_DAYS", 90),
         data_dir: PathBuf::from(std::env::var("LUMEN_DATA_DIR").unwrap_or_else(|_| "./data".into())),

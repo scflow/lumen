@@ -61,7 +61,9 @@ impl DiskIoCollector {
                 continue;
             }
             let dev = parts[2];
-            if dev.starts_with("loop") || dev.starts_with("ram") || dev.starts_with("sr") {
+            if dev.starts_with("loop") || dev.starts_with("ram") || dev.starts_with("sr")
+                || (dev.starts_with("mmcblk") && (dev.contains("boot") || dev.ends_with("rpmb")))
+            {
                 continue;
             }
             let Ok(reads) = parts[3].parse::<u64>() else { continue };
@@ -188,7 +190,7 @@ pub fn is_physical_disk(dev: &str) -> bool {
         return !rest.contains('p');
     }
     if let Some(rest) = dev.strip_prefix("mmcblk") {
-        return !rest.contains('p');
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
     }
     if dev.starts_with("sd")
         || dev.starts_with("vd")
@@ -248,6 +250,10 @@ mod tests {
         assert!(!is_physical_disk("sda1"));
         assert!(is_physical_disk("nvme0n1"));
         assert!(!is_physical_disk("nvme0n1p2"));
+        assert!(is_physical_disk("mmcblk2"));
+        assert!(!is_physical_disk("mmcblk2p2"));
+        assert!(!is_physical_disk("mmcblk2boot0"));
+        assert!(!is_physical_disk("mmcblk2boot1"));
         assert!(!is_physical_disk("dm-0"));
         assert!(!is_physical_disk("md0"));
     }

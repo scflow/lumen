@@ -20,6 +20,7 @@ struct Baseline {
 
 #[derive(Default)]
 pub(crate) struct Observations {
+    pub(crate) hardware: crate::hardware::Monitor,
     hosts: HashMap<String, Baseline>,
     last_sample: HashMap<String, (i64, u64)>,
     pub(crate) journal: HashMap<String, JournalStatus>,
@@ -139,16 +140,19 @@ impl Observations {
         }
         Ok(Self {
             hosts,
+            hardware: crate::hardware::Monitor::load(&db)?,
             ..Default::default()
         })
     }
 
     pub fn forget(&mut self, storage: &Storage, host: &str) -> anyhow::Result<()> {
-        storage
-            .meta
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM host_baselines WHERE host_id=?", [host])?;
+        let mut db = storage.meta.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM host_baselines WHERE host_id=?", [host])?;
+        tx.execute("DELETE FROM hardware_state WHERE host_id=?", [host])?;
+        tx.execute("DELETE FROM hardware_changes WHERE host_id=?", [host])?;
+        tx.commit()?;
+        self.hardware.forget(host);
         self.hosts.remove(host);
         self.last_sample.remove(host);
         self.journal.remove(host);
@@ -178,6 +182,10 @@ impl Observations {
             return None;
         }
         self.last_sample.insert(host.clone(), (s.at_ms, s.uptime_s));
+        match self.hardware.observe(storage, s) {
+            Ok(events) => out.events.extend(events),
+            Err(err) => tracing::warn!(%err, "Could not save hardware changes"),
+        }
         let boot = s
             .boot_id
             .as_deref()

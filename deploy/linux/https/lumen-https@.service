@@ -1,0 +1,32 @@
+[Unit]
+Description=Lumen private HTTPS gateway (%i)
+Wants=network-online.target lumen-hub.service
+After=network-online.target lumen-hub.service tailscaled.service
+
+[Service]
+Type=exec
+DynamicUser=yes
+LoadCredential=nginx.conf:/etc/lumen/https/%i.conf
+LoadCredential=routes.conf:/etc/lumen/https/routes.conf
+LoadCredential=ip.crt:/etc/lumen/https/ip.crt
+LoadCredential=ip.key:/etc/lumen/https/ip.key
+LoadCredential=tailnet.crt:/etc/lumen/https/tailnet.crt
+LoadCredential=tailnet.key:/etc/lumen/https/tailnet.key
+ExecStartPre=/usr/bin/python3 -c "import sys,json,urllib.request as u; c=u.build_opener(u.ProxyHandler({})); r=c.open('http://127.0.0.1:9800/api/v1/auth/session',timeout=5); sys.exit(0 if json.load(r).get('enabled') is True else 1)"
+ExecStartPre=/usr/sbin/nginx -e stderr -t -c %d/nginx.conf
+ExecStart=/usr/sbin/nginx -e stderr -c %d/nginx.conf
+Restart=on-failure
+RestartSec=30s
+KillSignal=SIGQUIT
+TimeoutStopSec=8s
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

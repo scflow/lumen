@@ -478,7 +478,6 @@ impl SystemCollector {
     }
 
     fn read_cpu_temp(&self) -> Option<f32> {
-        let mut fallback = None;
         for comp in &self.components {
             let Some(t) = comp.temperature() else { continue };
             if t <= 0.0 || t >= 150.0 {
@@ -493,12 +492,25 @@ impl SystemCollector {
             {
                 return Some((t * 10.0).round() / 10.0);
             }
-            if fallback.is_none() {
-                fallback = Some((t * 10.0).round() / 10.0);
-            }
         }
-        fallback
+        #[cfg(target_os = "linux")]
+        if let Some(temp) = linux_cpu_thermal_zone() {
+            return Some(temp);
+        }
+        None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cpu_thermal_zone() -> Option<f32> {
+    let zone = std::path::Path::new("/sys/class/thermal/thermal_zone0");
+    let kind = std::fs::read_to_string(zone.join("type")).ok()?;
+    if !matches!(kind.trim(), "cpu-thermal" | "cpu_thermal" | "soc-thermal") {
+        return None;
+    }
+    let raw = std::fs::read_to_string(zone.join("temp")).ok()?;
+    let temp = raw.trim().parse::<f32>().ok()? / 1000.0;
+    (temp > 0.0 && temp < 150.0).then_some(temp)
 }
 
 fn derive_parent_disk(device: &str, mount: &str) -> String {
@@ -506,9 +518,12 @@ fn derive_parent_disk(device: &str, mount: &str) -> String {
     if trimmed.is_empty() {
         return mount.to_string();
     }
-    if let Some(idx) = trimmed.find('p') {
-        if trimmed.starts_with("nvme") && trimmed[idx + 1..].chars().all(|c| c.is_ascii_digit()) {
-            return trimmed[..idx].to_string();
+    if let Some((disk, partition)) = trimmed.rsplit_once('p') {
+        if (disk.starts_with("nvme") || disk.starts_with("mmcblk"))
+            && !partition.is_empty()
+            && partition.bytes().all(|b| b.is_ascii_digit())
+        {
+            return disk.to_string();
         }
     }
     if (trimmed.starts_with("sd") || trimmed.starts_with("vd") || trimmed.starts_with("hd"))
@@ -517,6 +532,14 @@ fn derive_parent_disk(device: &str, mount: &str) -> String {
         return trimmed.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
     }
     trimmed.to_string()
+}
+
+#[test]
+fn groups_emmc_mounts_on_the_same_device() {
+    assert_eq!(derive_parent_disk("/dev/mmcblk2p1", "/boot"), "mmcblk2");
+    assert_eq!(derive_parent_disk("/dev/mmcblk2p2", "/"), "mmcblk2");
+    assert_eq!(derive_parent_disk("nvme0n1p3", "/"), "nvme0n1");
+    assert_eq!(derive_parent_disk("sda1", "/"), "sda");
 }
 
 fn classify_iface_kind(lower: &str) -> String {

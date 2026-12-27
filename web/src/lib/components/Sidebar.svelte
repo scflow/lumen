@@ -8,20 +8,25 @@
     HardDrive,
     LayoutGrid,
     Layers,
+    Microchip,
+    LogOut,
     Network,
     Plus,
     Server,
     Settings,
     SlidersHorizontal,
+    Thermometer,
     TriangleAlert,
   } from 'lucide-svelte';
   import { i18n } from '../i18n.svelte';
   import { store } from '../store.svelte';
+  import { signOut, session } from '../session.svelte';
   import NotificationIcon from './NotificationIcon.svelte';
   import { tr } from '../monitor/common';
   import type { TabId } from '../types';
 
   let { onNavigate }: { onNavigate?: () => void } = $props();
+  let logoutError = $state(false);
   const settings=$derived(store.tab==='settings');
   const section=$derived(store.settingsSection==='rules'||store.settingsSection==='general'?store.settingsSection:'notifications');
   const configuring=$derived(settings && section!=='general');
@@ -49,6 +54,8 @@
       { id: 'diskio', labelKey: 'nav.diskio', icon: Gauge },
       { id: 'network', labelKey: 'nav.network', icon: Network },
       { id: 'gpu', labelKey: 'nav.gpu', icon: Cpu },
+      { id: 'temperature', labelKey: 'nav.temperature', icon: Thermometer },
+      { id: 'hardware', labelKey: 'nav.hardware', icon: Microchip },
       { id: 'containers', labelKey: 'nav.containers', icon: Box },
       { id: 'hosts', labelKey: 'nav.hosts', icon: Server },
     ];
@@ -131,7 +138,7 @@
     <div class="rail-nodes space-y-0.5 overflow-y-auto">
       {#each store.fleet as h (h.id)}
         {@const active = (configuring?store.monitorHost:store.hostId) === h.id}
-        {@const warning = h.online && store.connected ? i18n.collectionIssues(h.collection_issues) : ''}
+        {@const warning = h.online && store.connected ? i18n.collectionIssues(h.collection_issues, h.gpu_fallback_kind) : ''}
         <button
           type="button"
           onclick={() => {
@@ -173,6 +180,14 @@
 
   <!-- Preferences -->
   <div class="rail-footer">
+    {#if session.current?.enabled}
+      {#if logoutError}
+        <p class="px-2 text-xs text-[var(--crit)]" role="alert">{tr('退出失败，请重试','Sign out failed. Try again.')}</p>
+      {/if}
+      <button class="sidebar-item" onclick={() => signOut().catch(() => logoutError = true)}>
+        <LogOut size={17}/><span>{tr('退出登录','Sign out')}</span>
+      </button>
+    {/if}
     {#if settings}
     <button class="sidebar-item" onclick={()=>{store.leaveSettings();onNavigate?.()}}>
       <ArrowLeft size={17}/><span>{tr('返回监控','Back to monitoring')}</span>

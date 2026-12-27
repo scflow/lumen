@@ -394,7 +394,7 @@ html,
   padding: 10px var(--rail-inset);
 }
 
-@media (max-height: 640px) {
+@media (max-height: 690px) {
   .rail-body { overflow-y: auto; scrollbar-width: thin; }
   .rail-nodes { flex: none; overflow: visible; }
   .node-heading { margin-top: 10px; }

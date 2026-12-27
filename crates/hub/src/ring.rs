@@ -6,6 +6,7 @@ use lumen_core::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::RwLock;
+use crate::storage::temperatures::Point as TemperaturePoint;
 
 const MAX_RING_POINTS: usize = 900; // 30 minutes at 2s cadence
 const MAX_SUB_POINTS: usize = 3600; // per-device / per-gpu ring capacity
@@ -21,6 +22,7 @@ struct HostRing {
     disk_points: VecDeque<DiskIoPoint>,
     gpu_points: VecDeque<GpuPoint>,
     gpu_proc_points: VecDeque<GpuProcPoint>,
+    temperatures: VecDeque<TemperaturePoint>,
 }
 
 impl HostRing {
@@ -34,6 +36,7 @@ impl HostRing {
             disk_points: VecDeque::with_capacity(MAX_SUB_POINTS),
             gpu_points: VecDeque::with_capacity(MAX_SUB_POINTS),
             gpu_proc_points: VecDeque::with_capacity(MAX_SUB_POINTS),
+            temperatures: VecDeque::new(),
         }
     }
 }
@@ -70,6 +73,26 @@ impl RingStore {
         }
         let mut map = self.hosts.write().expect("ring write lock");
         map.remove(id);
+    }
+
+    pub(crate) fn record_temperatures(&self, snap: &mut HostSnapshot) -> Vec<TemperaturePoint> {
+        let mut map = self.hosts.write().expect("ring write lock");
+        let ring = map.get_mut(&snap.host_id);
+        let previous = ring.as_ref().filter(|r| r.ssh_contact_only.is_none())
+            .and_then(|r| r.latest.as_ref());
+        let points = crate::storage::temperatures::sample(snap, previous);
+        if let Some(ring) = ring {
+            ring.temperatures.extend(points.iter().cloned());
+            while ring.temperatures.len() > MAX_SUB_POINTS {
+                ring.temperatures.pop_front();
+            }
+        }
+        points
+    }
+
+    pub(crate) fn temperatures(&self, id: &str) -> Vec<TemperaturePoint> {
+        self.hosts.read().expect("ring read lock").get(id)
+            .map(|r| r.temperatures.iter().cloned().collect()).unwrap_or_default()
     }
 
     pub fn push_snapshot(&self, snap: HostSnapshot, mode: HostMode) {
@@ -155,6 +178,7 @@ impl RingStore {
                     cpu_pct: None,
                     mem_pct: None,
                     gpu_count: 0,
+                    gpu_fallback_kind: None,
                     gpu_util_max: None,
                     vram_used_mb: None,
                     vram_total_mb: None,

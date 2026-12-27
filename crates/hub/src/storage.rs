@@ -14,8 +14,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tracing::{info, warn};
+pub(crate) mod temperatures;
 
 pub struct PendingSample {
+    pub(crate) temperatures: Vec<temperatures::Point>,
     pub host_id: String,
     pub point: MetricPoint,
     pub disk_points: Vec<DiskIoPoint>,
@@ -26,6 +28,8 @@ pub struct PendingSample {
 pub struct Storage {
     data_dir: PathBuf,
     pub(crate) meta: Mutex<Connection>,
+    // Keep just one weekly writer open so closing it does not checkpoint every batch.
+    writer: Mutex<Option<(String, Connection)>>,
 }
 
 impl Storage {
@@ -82,6 +86,13 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS host_baselines (
                 host_id TEXT PRIMARY KEY, data TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS hardware_state (
+                host_id TEXT PRIMARY KEY, data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS hardware_changes (
+                id INTEGER PRIMARY KEY, host_id TEXT NOT NULL, data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS hardware_by_host ON hardware_changes(host_id, id DESC);
             CREATE TABLE IF NOT EXISTS notification_queue (
                 channel_id TEXT NOT NULL, event_id INTEGER NOT NULL, reminder INTEGER NOT NULL DEFAULT 0,
                 due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -130,6 +141,7 @@ impl Storage {
         Ok(Self {
             data_dir,
             meta: Mutex::new(conn),
+            writer: Mutex::new(None),
         })
     }
 
@@ -375,8 +387,13 @@ impl Storage {
             by_shard.entry(key).or_default().push(item);
         }
 
+        let mut writer = self.writer.lock().expect("shard writer lock");
         for (shard_key, items) in by_shard {
-            let mut conn = self.open_shard(&shard_key)?;
+            if writer.as_ref().is_none_or(|(key, _)| *key != shard_key) {
+                let conn = self.open_shard(&shard_key)?;
+                *writer = Some((shard_key, conn));
+            }
+            let (_, conn) = writer.as_mut().expect("weekly writer initialized");
             let tx = conn.transaction()?;
             {
                 let mut stmt_h = tx.prepare_cached(
@@ -394,8 +411,12 @@ impl Storage {
                 let mut stmt_g = tx.prepare_cached(
                     "INSERT INTO gpu_points(
                         host_id, ts, gpu_index, util_pct, vram_used_mb, temp_c, power_w,
-                        fan_pct, clock_mhz, throttled
-                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                        fan_pct, clock_mhz, throttled, thermal
+                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                )?;
+                let mut stmt_t = tx.prepare_cached(
+                    "INSERT INTO temperature_points(host_id, ts, sensor, celsius, events)
+                     VALUES(?1,?2,?3,?4,?5)",
                 )?;
                 let mut stmt_gp = tx.prepare_cached(
                     "INSERT INTO gpu_proc_points(
@@ -422,6 +443,12 @@ impl Storage {
                         p.net_rx_mb_s,
                         p.net_tx_mb_s
                     ])?;
+                    for t in &item.temperatures {
+                        // GPU core history already lives in gpu_points.
+                        if !t.id.starts_with("gpu:") {
+                            stmt_t.execute(params![item.host_id, t.ts, t.id, t.celsius, t.events])?;
+                        }
+                    }
                     for d in &item.disk_points {
                         stmt_d.execute(params![
                             item.host_id,
@@ -445,7 +472,8 @@ impl Storage {
                             g.power_w,
                             g.fan_pct.map(|v| v as f64),
                             g.clock_mhz.map(|v| v as f64),
-                            if g.throttled { 1_i64 } else { 0_i64 }
+                            g.throttled,
+                            g.thermal
                         ])?;
                     }
                     for gp in &item.gpu_proc_points {
@@ -958,6 +986,10 @@ impl Storage {
                 .and_then(|s| s.strip_suffix(".db"))
             {
                 if !keep_keys.contains(stem) {
+                    let mut writer = self.writer.lock().expect("shard writer lock");
+                    if writer.as_ref().is_some_and(|(key, _)| key == stem) {
+                        *writer = None;
+                    }
                     let base = entry.path();
                     if std::fs::remove_file(&base).is_ok() {
                         let _ = std::fs::remove_file(format!("{}-wal", base.display()));
@@ -979,6 +1011,8 @@ impl Storage {
 
     fn open_shard(&self, key: &str) -> Result<Connection> {
         let conn = open_sqlite(&self.shard_path(key))?;
+        // Sync each batch to the WAL even when the next checkpoint is hours away.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS host_points (
@@ -1026,6 +1060,12 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_gpu_host_ts ON gpu_points(host_id, ts);
 
+            CREATE TABLE IF NOT EXISTS temperature_points (
+                host_id TEXT NOT NULL, ts INTEGER NOT NULL, sensor TEXT NOT NULL,
+                celsius REAL NOT NULL, events INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_temperature_host_ts ON temperature_points(host_id, ts);
+
             CREATE TABLE IF NOT EXISTS gpu_proc_points (
                 host_id TEXT NOT NULL,
                 ts INTEGER NOT NULL,
@@ -1035,6 +1075,9 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_gproc_host_ts ON gpu_proc_points(host_id, ts);
             "#,
         )?;
+        if conn.prepare("SELECT thermal FROM gpu_points LIMIT 0").is_err() {
+            conn.execute("ALTER TABLE gpu_points ADD COLUMN thermal INTEGER", [])?;
+        }
         // Idempotent migration for existing weekly shards created before fan/clock/throttled
         let _ = conn.execute("ALTER TABLE gpu_points ADD COLUMN fan_pct REAL", []);
         let _ = conn.execute("ALTER TABLE gpu_points ADD COLUMN clock_mhz REAL", []);
@@ -1115,6 +1158,9 @@ mod tests {
         let now = Utc::now().timestamp();
 
         let batch = vec![PendingSample {
+            temperatures: vec![temperatures::Point {
+                ts: now - 30, id: "cpu:0".into(), celsius: 59., events: 3,
+            }],
             host_id: "local".into(),
             point: MetricPoint {
                 ts: now - 30,
@@ -1151,6 +1197,7 @@ mod tests {
                 fan_pct: Some(55),
                 clock_mhz: Some(1410),
                 throttled: false,
+                thermal: false,
             }],
             gpu_proc_points: vec![GpuProcPoint {
                 ts: now - 30,
@@ -1160,6 +1207,9 @@ mod tests {
         }];
 
         store.flush_batch(&batch).unwrap();
+        let thermal = store.query_temperatures("local", "1h", &[]).unwrap();
+        assert_eq!(thermal.series["cpu:0"].events, 3);
+        assert_eq!(thermal.series["gpu:0"].peak, 65.);
         let hist = store
             .query_history("local", "1h", &[], &[], &[], &[])
             .unwrap();
@@ -1172,6 +1222,7 @@ mod tests {
         assert_eq!(hist.gpu_series[&0].fan_pct[0], Some(55.0));
         assert_eq!(hist.gpu_services["host:python"][0], Some(8.0));
 
+        drop(store);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

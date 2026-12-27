@@ -5,7 +5,7 @@ use lumen_core::AlertEvent;
 
 pub(super) struct Notice {
     pub event: AlertEvent,
-    host: String,
+    pub(super) host: String,
 }
 
 impl Notice {
@@ -13,7 +13,13 @@ impl Notice {
         let fallback = if event.host_id == "local" {
             "本机"
         } else {
-            &event.host_id
+            // A queued event can outlive its SSH alias. Keep the internal ID
+            // for routing and history, but never use its namespace in chat.
+            event
+                .host_id
+                .strip_prefix(crate::ssh_sync::ID_PREFIX)
+                .filter(|alias| !alias.is_empty())
+                .unwrap_or(&event.host_id)
         };
         let host = line(
             name.as_deref()
@@ -41,13 +47,13 @@ fn elapsed(seconds: i64) -> String {
     let s = seconds.max(0);
     let (days, hours, minutes, secs) = (s / 86400, s / 3600 % 24, s / 60 % 60, s % 60);
     match s {
-        0..60 => format!("{secs}秒"),
-        60..3600 if secs == 0 => format!("{minutes}分钟"),
-        60..3600 => format!("{minutes}分{secs}秒"),
-        3600..86400 if minutes == 0 => format!("{hours}小时"),
-        3600..86400 => format!("{hours}小时{minutes}分"),
-        _ if hours == 0 => format!("{days}天"),
-        _ => format!("{days}天{hours}小时"),
+        0..60 => format!("{secs} 秒"),
+        60..3600 if secs == 0 => format!("{minutes} 分钟"),
+        60..3600 => format!("{minutes} 分 {secs} 秒"),
+        3600..86400 if minutes == 0 => format!("{hours} 小时"),
+        3600..86400 => format!("{hours} 小时 {minutes} 分钟"),
+        _ if hours == 0 => format!("{days} 天"),
+        _ => format!("{days} 天 {hours} 小时"),
     }
 }
 
@@ -81,7 +87,7 @@ pub(super) fn connection(e: &AlertEvent) -> bool {
         && !e.message.contains("尚未建立联系")
 }
 
-fn connectivity(notices: &[Notice], label: &str, reminder: bool, now: i64) -> (String, String) {
+fn connectivity(notices: &[Notice], reminder: bool, now: i64) -> (String, String) {
     let first = &notices[0].event;
     let resolved = first.severity == "resolved";
     let names = notices
@@ -91,52 +97,52 @@ fn connectivity(notices: &[Notice], label: &str, reminder: bool, now: i64) -> (S
         .join("、");
     let compact = names.chars().count() <= 18 && notices.len() <= 2;
     let who = if compact {
-        names.clone()
+        format!("{names} ")
     } else if notices.len() == 1 {
-        shorten(&names, 18)
+        format!("{} ", shorten(&names, 18))
     } else {
-        format!("{} 等 {} 台", shorten(&notices[0].host, 12), notices.len())
+        format!(
+            "{} 等 {} 台主机",
+            shorten(&notices[0].host, 12),
+            notices.len()
+        )
     };
     let end = if reminder { now } else { first.ts };
     let same_start = notices
         .iter()
         .all(|n| n.event.started_at == first.started_at);
     let duration = elapsed(end - first.started_at);
-    let state = if resolved {
-        "已上线"
-    } else if reminder {
-        "仍失联"
-    } else {
-        "失联"
-    };
-    let title = match (same_start, resolved) {
-        (false, _) => format!("{who} {state}"),
-        (true, true) => format!("{who} {state} · 失联 {duration}"),
-        (true, false) => format!("{who} {state} {duration}"),
+    let title = match (same_start, resolved, reminder) {
+        (true, true, _) => format!("{who}已恢复，离线了 {duration}"),
+        (true, false, true) => format!("{who}已失联 {duration}，仍未恢复"),
+        (true, false, false) => format!("{who}失联 {duration}"),
+        (false, true, _) => format!("{who}已恢复"),
+        (false, false, true) => format!("{who}仍未恢复"),
+        (false, false, false) => format!("{who}失联"),
     };
     let probe = &first.subject;
     let mut lines = Vec::new();
     if !same_start {
         for n in notices {
             lines.push(format!(
-                "{} · 失联 {} · {} 起",
+                "{} 从 {} 起失联 {}",
                 n.host,
-                elapsed(end - n.event.started_at),
-                clock(n.event.started_at, now)
+                clock(n.event.started_at, now),
+                elapsed(end - n.event.started_at)
             ));
         }
     } else if !compact {
         lines.push(names);
     }
-    let time = if resolved && same_start {
-        interval(first, now)
+    lines.push(if resolved && same_start {
+        format!(
+            "{probe} 连续两次响应正常，失联时段 {}",
+            interval(first, now)
+        )
+    } else if resolved {
+        format!("{} {probe} 连续两次响应正常", clock(end, now))
     } else {
-        clock(end, now)
-    };
-    lines.push(if resolved {
-        format!("{probe} 连续两次响应正常 · {time}")
-    } else {
-        format!("{label} · {probe} 未响应 · {time}")
+        format!("{} {probe} 未响应", clock(end, now))
     });
     (title, lines.join("\n"))
 }
@@ -144,19 +150,18 @@ fn connectivity(notices: &[Notice], label: &str, reminder: bool, now: i64) -> (S
 pub(super) fn chat(
     notices: &[Notice],
     channel: &str,
-    label: &str,
     reminder: bool,
     now: i64,
 ) -> (String, String) {
     let Some(n) = notices.first() else {
         return (
-            format!("{} · 测试通知", line(channel)),
-            format!("通知渠道可用 · {}", clock(now, now)),
+            format!("{} 测试通知", line(channel)),
+            format!("{} 通知发送成功", clock(now, now)),
         );
     };
     let e = &n.event;
     if connection(e) {
-        return connectivity(notices, label, reminder, now);
+        return connectivity(notices, reminder, now);
     }
 
     let resolved = e.severity == "resolved";
@@ -171,9 +176,9 @@ pub(super) fn chat(
     let metric = match preset.map(|p| p.0) {
         Some("gpu_temp_c") => Some(("温度", "°C")),
         Some("gpu_util_pct") => Some(("利用率", "%")),
-        Some("vram_pct") => Some(("显存", "%")),
-        Some("mem_pct") => Some(("内存", "%")),
-        Some("cpu_pct") => Some(("CPU", "%")),
+        Some("vram_pct") => Some(("显存使用率", "%")),
+        Some("mem_pct") => Some(("内存使用率", "%")),
+        Some("cpu_pct") => Some(("CPU 使用率", "%")),
         Some("disk_pct") => Some(("磁盘占用", "%")),
         Some("disk_latency") => Some(("磁盘延迟", "ms")),
         _ => None,
@@ -188,11 +193,14 @@ pub(super) fn chat(
             unit
         );
         let title = if resolved {
-            format!("{host} · {target}恢复 · {current}")
+            format!("{host} {target}已恢复至 {current}")
         } else if reminder {
-            format!("{host} · {target}仍异常 · {}", elapsed(now - e.started_at))
+            format!(
+                "{host} {target}已超标 {}，仍未恢复",
+                elapsed(now - e.started_at)
+            )
         } else {
-            format!("{host} · {label} · {target} {current}")
+            format!("{host} {target}已达 {current}")
         };
         let mut details = Vec::new();
         if host != n.host {
@@ -201,19 +209,19 @@ pub(super) fn chat(
         if !target.contains(&resource) {
             details.push(resource);
         }
-        if reminder {
-            details.push(format!("触发时 {current}"));
-        }
-        details.push(format!("阈值 {}{unit}", e.threshold));
-        if resolved {
-            details.push(format!("持续 {}", elapsed(e.ts - e.started_at)));
-        }
+        let threshold = format!("阈值 {}{unit}", e.threshold);
         details.push(if resolved {
-            interval(e, now)
+            format!(
+                "{} 达到{threshold}，持续了 {}",
+                interval(e, now),
+                elapsed(e.ts - e.started_at)
+            )
+        } else if reminder {
+            format!("{} 触发时为 {current}，{threshold}", clock(e.ts, now))
         } else {
-            clock(e.ts, now)
+            format!("{} 触发告警，{threshold}", clock(e.ts, now))
         });
-        return (title, details.join(" · "));
+        return (title, details.join("\n"));
     }
     let (signal, mut detail) = match (rule_id, rule.as_str()) {
         ("builtin-collection", "采集异常") => {
@@ -231,38 +239,46 @@ pub(super) fn chat(
             (format!("{resource} 尚未连接"), "请检查连接配置".into())
         }
         _ => {
+            let repeats_rule = msg.split_once(" · ").is_some_and(|(source, status)| {
+                source == resource && (status == rule || status == "已恢复")
+            });
             let title = if !resource.is_empty()
                 && !rule.contains(&resource)
                 && resource.chars().count() <= 14
             {
-                format!("{resource} · {rule}")
+                format!("{resource} {rule}")
             } else {
                 rule
             };
-            let detail =
-                if !resource.is_empty() && !title.contains(&resource) && !msg.contains(&resource) {
-                    format!("{resource} · {msg}")
-                } else if msg == title || msg == format!("{resource} · 已恢复") {
+            let detail = if repeats_rule || msg == title {
+                if title.contains(&resource) {
                     String::new()
                 } else {
-                    msg
-                };
+                    resource
+                }
+            } else if !title.contains(&resource) && !msg.contains(&resource) {
+                format!("{resource}\n{msg}")
+            } else {
+                msg
+            };
             (title, detail)
         }
     };
+    // Event descriptions may still use the separator in the event log and Webhook.
+    let signal = signal.replace(" · ", "，");
     let brief = shorten(&signal, 24);
     let title = if resolved {
         format!(
-            "{host} · 已恢复 · {brief} · {}",
+            "{host} 已恢复，{brief}持续了 {}",
             elapsed(e.ts - e.started_at)
         )
     } else if reminder {
         format!(
-            "{host} · 仍未恢复 · {brief} · {}",
+            "{host} {brief}已持续 {}，仍未恢复",
             elapsed(now - e.started_at)
         )
     } else {
-        format!("{host} · {label} · {brief}")
+        format!("{host} {brief}")
     };
     let mut parts = Vec::new();
     if host != n.host {
@@ -275,12 +291,12 @@ pub(super) fn chat(
         if reminder {
             detail = format!("触发时 {detail}");
         }
-        parts.push(detail);
+        parts.push(detail.replace(" · ", "，"));
     }
     parts.push(if resolved {
         interval(e, now)
     } else {
         clock(e.ts, now)
     });
-    (title, parts.join(" · "))
+    (title, parts.join("\n"))
 }

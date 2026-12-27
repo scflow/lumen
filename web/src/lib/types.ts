@@ -5,6 +5,8 @@ export type TabId =
   | 'diskio'
   | 'network'
   | 'gpu'
+  | 'temperature'
+  | 'hardware'
   | 'containers'
   | 'hosts'
   | 'settings';
@@ -14,6 +16,26 @@ export type ThemeMode = 'system' | 'dark' | 'light';
 export interface CollectionIssue {
   source: 'system' | 'partial' | 'temperature' | 'processes' | 'mounts' | 'disks' | 'disk_io' | 'network' | 'ports' | 'docker' | 'gpu';
   kind: 'timeout' | 'failed';
+}
+
+export interface GpuFallback {
+  kind: 'driver_mismatch' | 'nvml_unavailable' | 'matched_nvml';
+  kernel_version: string | null;
+  library_version: string | null;
+  devices: {
+    name: string;
+    pci_bus_id: string;
+    uuid: string | null;
+    minor: number | null;
+  }[];
+}
+
+export interface TemperatureSensor {
+  id: string;
+  source: string;
+  celsius: number;
+  critical_c?: number;
+  throttle_count?: number;
 }
 
 export interface HostSnapshot {
@@ -27,6 +49,8 @@ export interface HostSnapshot {
   uptime_s: number;
   at_ms: number;
   collection_issues?: CollectionIssue[];
+  gpu_fallback?: GpuFallback;
+  temperatures?: TemperatureSensor[];
   cpu: {
     usage_pct: number;
     cores: number;
@@ -326,6 +350,7 @@ export interface HostSummary {
   cpu_pct: number | null;
   mem_pct: number | null;
   gpu_count: number;
+  gpu_fallback_kind?: GpuFallback['kind'];
   gpu_util_max: number | null;
   vram_used_mb: number | null;
   vram_total_mb: number | null;

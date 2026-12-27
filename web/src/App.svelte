@@ -19,16 +19,20 @@
   import ContainersView from './lib/views/ContainersView.svelte';
   import DiskIoView from './lib/views/DiskIoView.svelte';
   import GpuAiView from './lib/views/GpuAiView.svelte';
+  import HardwareView from './lib/views/HardwareView.svelte';
+  import TemperatureView from './lib/views/TemperatureView.svelte';
   import HostsAlertsView from './lib/views/HostsAlertsView.svelte';
   import NetworkView from './lib/views/NetworkView.svelte';
   import OverviewView from './lib/views/OverviewView.svelte';
   import StorageView from './lib/views/StorageView.svelte';
 
   const views = {
+    hardware: HardwareView,
+    temperature: TemperatureView,
     overview: OverviewView, compute: ComputeView, storage: StorageView, diskio: DiskIoView,
     network: NetworkView, gpu: GpuAiView, containers: ContainersView, hosts: HostsAlertsView, settings: SettingsView,
   };
-  const historicalViews = new Set<TabId>(['overview', 'compute', 'diskio', 'network', 'gpu']);
+  const historicalViews = new Set<TabId>(['overview', 'compute', 'diskio', 'network', 'gpu', 'temperature']);
   let View = $derived(views[store.tab]);
   const settings = $derived(store.tab==='settings');
   const settingsTitle = $derived({
@@ -73,6 +77,7 @@
     host && !host.online && host.last_seen_ms > 0 ? 'status.offline' :
     !host?.online ? 'status.waiting' : 'status.online');
   let issues = $derived(hostStatus === 'status.online' ? host?.collection_issues : undefined);
+  let degraded = $derived(hostStatus === 'status.online' && host?.gpu_fallback_kind === 'matched_nvml');
   let stale = $derived(issues?.some(issue => issue.source === 'system'));
   let activeHostLabel = $derived(
     store.hostId === 'local'
@@ -243,21 +248,25 @@
 
     <!-- Content -->
     <main class="workspace-main" aria-labelledby="view-title">
-      {#if hostScoped && issues?.length}
+      {#if hostScoped && (issues?.length || (degraded && store.tab !== 'hardware'))}
         <div role="status" class="mb-3 flex items-center gap-2 rounded-lg bg-[var(--warn-soft)] px-3 py-2 text-[13px] text-[var(--warn)]">
           <TriangleAlert size={16} class="shrink-0" aria-hidden="true" />
           <span>
-            {i18n.collectionIssues(issues)}
+            {i18n.collectionIssues(issues, host?.gpu_fallback_kind)}
             {#if stale && snap}
               · {i18n.t('probe.last')} {new Date(snap.at_ms).toLocaleString()}
             {/if}
-            · {i18n.t('probe.retry')}
+            {#if issues?.length} · {i18n.t('probe.retry')}{/if}
           </span>
+          {#if host?.gpu_fallback_kind && store.tab !== 'hardware'}
+            <button type="button" class="ml-auto shrink-0 cursor-pointer font-medium text-[var(--accent)]"
+              onclick={() => store.setTab('hardware')}>{i18n.t('nav.hardware')}</button>
+          {/if}
         </div>
       {/if}
       {#key store.tab}
         <div use:showView={store.tab}>
-          {#if hostScoped && stale && !snap}
+          {#if hostScoped && stale && !snap && store.tab !== 'temperature' && store.tab !== 'hardware'}
             <div class="card empty">{i18n.t('probe.empty')}</div>
           {:else}
             <View />

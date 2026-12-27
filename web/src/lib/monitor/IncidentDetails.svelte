@@ -14,11 +14,13 @@
     Math.abs(e.ts-event.ts)<=900),event].sort((a,b)=>a.ts-b.ts||a.id-b.id));
   const hint=$derived.by(()=>{
     switch(metric){
+      case 'hardware_fault': return tr('打开该主机的「硬件与驱动」，核对变更时间线、原驱动和设备连接。','Check the timeline, previous driver and device connections in Hardware & drivers for this host.');
       case 'offline': return tr('先核对网络和 SSH 或 Agent 的响应，再查看管理口的电源状态。主机失联时，供电状态和故障原因仍需确认。','Check networking and SSH or agent access. Verify power independently through the management controller.');
       case 'reboot': return tr('核对计划重启记录，检查上次启动末尾的内核事件及本次未启动的服务。','Check planned maintenance, the previous boot’s kernel events and services that failed to start.');
       case 'kernel_event': return tr('按事件时间核对主机上的内核日志。这里只有故障摘要，日志停止更新或重启可能导致部分记录缺失。','Check the kernel journal at this time. This is a summary. Interruptions and reboots may leave gaps.');
       case 'root_readonly': case 'disk_latency': return tr('检查对应设备的 I/O 错误、文件系统日志和磁盘健康。高延迟本身无法确认硬盘损坏。','Review device I/O errors, filesystem events and drive health. High latency alone cannot establish drive failure.');
       case 'gpu_missing': return tr('核对 UUID、驱动和 NVML 状态。设备不可见可能由驱动、硬件或设备配置变化造成。','Check the GPU UUID, driver and NVML. Device visibility can change with driver, hardware or configuration issues.');
+      case 'gpu_driver': return tr('在「硬件与驱动」核对内核驱动和默认 NVML 版本。兼容库可继续采集，默认 NVML 连续两次正常读取显卡后才解除告警。','Check driver and NVML versions in Hardware & drivers. Fallback keeps monitoring active. Two successful samples from the default library clear this warning.');
       case 'docker_exit': case 'docker_restarting': case 'docker_unhealthy': return tr('检查容器的退出状态、近期日志和健康检查，核对是否有计划内操作。','Check container logs, exit state, health checks and any planned changes.');
       default: return '';
     }
