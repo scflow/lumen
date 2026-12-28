@@ -21,6 +21,10 @@ function Get-LumenInventoryGroup([string]$kind, [string]$className) {
             serial = $dev.SerialNumber
             mac = $dev.MACAddress
         }
+        if ($kind -eq 'gpu') {
+            $values.vendor = $dev.AdapterCompatibility
+            if (!$values.version) { $values.version = $dev.DriverVersion }
+        }
         if ($kind -eq 'network') {
             if ($dev.NetConnectionStatus -eq 2) {
                 $values.state = 'up'

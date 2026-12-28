@@ -4,7 +4,9 @@ use crate::diagnostics::{Observation, failed};
 use crate::storage::Storage;
 use anyhow::Result;
 use chrono::Utc;
-use lumen_core::{CollectionSource, GpuFallbackKind, HardwareDevice, HardwareKind, HostSnapshot};
+use lumen_core::{
+    CollectionSource, GpuFallbackKind, HardwareDevice, HardwareKind, HostSnapshot, is_virtual_display,
+};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -292,10 +294,15 @@ impl Monitor {
         let mut stmt = db.prepare("SELECT host_id, data FROM hardware_state")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (id, data) = row?;
-            let Ok(saved) = serde_json::from_str(&data) else {
+            let Ok(mut saved) = serde_json::from_str::<Baseline>(&data) else {
                 tracing::warn!(host = %id, "Ignoring unreadable hardware baseline");
                 continue;
             };
+            // Drop previous versions' virtual outputs before comparing inventories.
+            // Otherwise the second clean scan would report a missing GPU.
+            if let Some(gpus) = saved.groups.get_mut(&HardwareKind::Gpu) {
+                gpus.retain(|id, _| !is_virtual_display(id));
+            }
             hosts.insert(
                 id,
                 Host {
@@ -341,7 +348,42 @@ impl Monitor {
             host.scan_ms = Some(now);
             host.complete.clear();
             for (&kind, items) in &scan.groups {
-                host.group(kind, items, &mut next, &mut log, &mut alerts, now);
+                // PCI inventory does not include SoC GPUs. Use only stable fields:
+                // clock and power state transitions must not write hardware history.
+                if kind == HardwareKind::Gpu
+                    && failed(s, CollectionSource::Temperature)
+                    && host
+                        .saved
+                        .groups
+                        .get(&kind)
+                        .is_some_and(|group| group.keys().any(|id| id.starts_with("platform:")))
+                {
+                    continue;
+                }
+                let mut combined;
+                // PCI devices already have a full inventory with model and firmware.
+                let mut platform = s.platform_gpus.iter()
+                    .filter(|g| g.bus == lumen_core::GpuBus::Platform)
+                    .peekable();
+                let devices = if kind == HardwareKind::Gpu && platform.peek().is_some() {
+                    combined = items.clone();
+                    combined.extend(platform.map(|g| HardwareDevice {
+                        id: format!("platform:{}", g.id),
+                        name: g.name.clone(),
+                        fields: Fields::from([
+                            ("node".into(), g.id.clone()),
+                            ("vendor".into(), g.vendor.clone()),
+                            (
+                                "driver".into(),
+                                g.driver.clone().unwrap_or_else(|| "unbound".into()),
+                            ),
+                        ]),
+                    }));
+                    &combined
+                } else {
+                    items
+                };
+                host.group(kind, devices, &mut next, &mut log, &mut alerts, now);
             }
             host.pending.retain(|(k, _), _| host.complete.contains(k));
         }
@@ -386,7 +428,12 @@ impl Monitor {
         )?;
         let mut history = Vec::<Value>::new();
         for row in stmt.query_map([id], |r| r.get::<_, String>(0))? {
-            if let Ok(change) = serde_json::from_str(&row?) {
+            if let Ok(change) = serde_json::from_str::<Value>(&row?) {
+                if change["group"] == "gpu"
+                    && change["device_id"].as_str().is_some_and(is_virtual_display)
+                {
+                    continue;
+                }
                 history.push(change);
             }
         }

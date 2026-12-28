@@ -20,7 +20,7 @@
   const order: Group[] = ['cpu', 'gpu', 'vram', 'nvme', 'other'];
   const colors = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-4)', 'var(--chart-3)', 'var(--chart-6)', 'var(--chart-5)'];
   const names = $derived({
-    cpu: tr('CPU 封装', 'CPU package'), gpu: tr('GPU 核心', 'GPU core'),
+    cpu: tr('CPU 封装', 'CPU package'), gpu: 'GPU',
     vram: tr('GPU 显存', 'GPU memory'), nvme: 'NVMe', other: tr('其他', 'Other'),
   });
   let history = $state.raw<History | null>(null);
@@ -76,6 +76,7 @@
       case 'cpu': return device === 'CPU' ? device : 'CPU ' + device;
       case 'core': return 'CPU ' + device + tr(' 最热核心', ' hottest core');
       case 'gpu': return 'GPU ' + device + tr(' 核心', ' core');
+      case 'gpu_zone': return tr('GPU 热区', 'GPU thermal zone') + ' · ' + device;
       case 'vram': return 'GPU ' + device + tr(' 显存', ' memory');
       case 'board': return device.startsWith('pch_') ? tr('芯片组', 'Chipset') : device;
       case 'nic': return tr('网卡 ', 'NIC ') + device;
@@ -99,7 +100,7 @@
     return [...ids].map(id => {
       const kind = id.split(':')[0];
       const device = id.slice(kind.length + 1);
-      const key: Group = kind === 'core' ? 'cpu' : kind === 'aux' ? 'nvme'
+      const key: Group = kind === 'core' ? 'cpu' : kind === 'aux' ? 'nvme' : kind === 'gpu_zone' ? 'gpu'
         : order.find(k => k === kind) ?? 'other';
       const sensor = live.get(id);
       const current = online ? sensor?.celsius ?? null : null;
@@ -117,7 +118,7 @@
   const groups = $derived.by(() => order.flatMap(key => {
     const members = rows.filter(r => r.key === key);
     if (!members.length) return [];
-    const main = members.filter(r => r.kind === key);
+    const main = members.filter(r => r.kind === key || r.kind === 'gpu_zone');
     const devices = main.length ? main : members;
     const hottest = devices.filter(r => r.current != null).sort((a,b) => b.current! - a.current!)[0];
     const name = key === 'other' && devices.length === 1 ? devices[0].name : names[key];
@@ -135,7 +136,7 @@
     : groups.map(g => ({ key: g.key, id: '', name: g.name, color: g.color,
         current: g.hottest?.current, warning: g.hottest?.warning,
         caption: !g.hottest ? tr('仅历史', 'History only') :
-          (g.key === 'gpu' || g.key === 'vram') ? 'GPU ' + g.hottest.device : g.hottest.name })));
+          (g.hottest.kind === 'gpu' || g.hottest.kind === 'vram') ? 'GPU ' + g.hottest.device : g.hottest.name })));
   const comparison = $derived(focus ? rows.filter(r => r.device === focus.device &&
     (r.key === focus.key || (['gpu','vram'].includes(r.key) && ['gpu','vram'].includes(focus.key)))) : visible);
 

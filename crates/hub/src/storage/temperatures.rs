@@ -156,13 +156,20 @@ impl Storage {
         &self,
         host: &str,
         range: &str,
+        local_sample_secs: u64,
         hot: &[Point],
     ) -> Result<History> {
         let now = Utc::now().timestamp();
         let (span, step) = parse_range(range);
         let since = now - span;
-        // SSH samples are ~8s apart. Avoid empty buckets between consecutive samples.
-        let step = if host == "local" { step } else { step.max(15) };
+        // A 4 s bucket on a 10 s ARM collector would turn every sample into
+        // an isolated dot. Keep actual missed samples visible as gaps.
+        let min_step = if host == "local" {
+            local_sample_secs.min(span as u64) as i64
+        } else {
+            15
+        };
+        let step = step.max(min_step);
         let mut history = History::new(now, span, step);
         for key in shard_keys_between(since, now) {
             let path = self.shard_path(&key);
@@ -237,10 +244,35 @@ mod tests {
             if migrate {
                 drop(store.open_shard(&key)?);
             }
-            let h = store.query_temperatures("node", "7d", &hot)?;
+            let h = store.query_temperatures("node", "7d", 2, &hot)?;
             let s = &h.series["gpu:0"];
             assert_eq!((s.mean, s.peak, s.events, s.count), (64., 66., 1, 2));
         }
+        drop(store);
+        std::fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn short_range_follows_the_local_sampling_interval() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("lumen-sampling-{}", uuid::Uuid::new_v4()));
+        let store = Storage::open(&tmp)?;
+        let start = Utc::now().timestamp() - 60;
+        let hot = [0, 10, 30].map(|delta| Point {
+            ts: start + delta,
+            id: "soc:SoC".into(),
+            celsius: 57.,
+            events: 0,
+        });
+        let h = store.query_temperatures("local", "15m", 10, &hot)?;
+        assert_eq!(h.step, 10);
+        let first = ((start - h.start) / h.step) as usize;
+        assert_eq!(
+            h.series["soc:SoC"].peaks[first..first + 4],
+            [Some(57.), Some(57.), None, Some(57.)]
+        );
+        assert_eq!(store.query_temperatures("local", "15m", 2, &[])?.step, 4);
+        assert_eq!(store.query_temperatures("node", "15m", 10, &[])?.step, 15);
         drop(store);
         std::fs::remove_dir_all(tmp)?;
         Ok(())

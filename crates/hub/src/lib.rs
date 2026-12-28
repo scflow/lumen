@@ -52,6 +52,7 @@ pub trait DesktopWindowHandler: Send + Sync {
 }
 
 pub struct AppState {
+    pub(crate) local_sample_secs: u64,
     pub(crate) ssh_sync: Option<ssh_sync::SshSync>,
     pub(crate) auth: Option<auth::DashboardAuth>,
     pub ring: RingStore,
@@ -181,6 +182,7 @@ pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<EmbeddedHub> {
     let cancel = CancellationToken::new();
 
     let state = Arc::new(AppState {
+        local_sample_secs: sample_secs,
         ssh_sync,
         auth,
         ring,

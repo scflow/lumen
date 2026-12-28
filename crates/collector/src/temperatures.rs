@@ -38,6 +38,15 @@ pub fn parse(text: &str) -> Vec<TemperatureSensor> {
             "k10temp" | "zenpower" => continue,
             "nvme" if matches!(*label, "Composite" | "temp1") => format!("nvme:{dev}"),
             "nvme" => format!("aux:{dev} {label}"),
+            // A thermal zone identifies the GPU area, not an NVML index.
+            "zone"
+                if matches!(
+                    *dev,
+                    "gpu-thermal" | "gpu_thermal" | "gpu-therm" | "GPU-therm"
+                ) =>
+            {
+                format!("gpu_zone:{dev}")
+            }
             "zone" | "cpu_thermal" | "soc_thermal" => "soc:SoC".into(),
             "scpi_sensors" if *label == "aml_thermal" => "soc:SoC".into(),
             "scpi_sensors" => continue,
@@ -78,17 +87,30 @@ pub fn cpu_max(sensors: &[TemperatureSensor]) -> Option<f32> {
 }
 
 #[cfg(target_os = "linux")]
-pub async fn local() -> Vec<TemperatureSensor> {
+pub async fn local_sensors()
+-> Result<(Vec<TemperatureSensor>, Vec<lumen_core::PlatformGpu>), lumen_core::CollectionIssue> {
+    use lumen_core::{CollectionIssue, CollectionSource};
     use std::process::Stdio;
     let probe = tokio::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(include_str!("temperatures.sh"))
+        .arg(
+            concat!(
+                include_str!("temperatures.sh"),
+                "\n",
+                include_str!("platform_gpu.sh")
+            )
+            .replace("\r\n", "\n"),
+        )
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(std::time::Duration::from_secs(2), probe).await {
-        Ok(Ok(output)) => parse(&String::from_utf8_lossy(&output.stdout)),
-        _ => Vec::new(),
+        Ok(Ok(output)) if output.status.success() => {
+            let raw = String::from_utf8_lossy(&output.stdout);
+            Ok((parse(&raw), crate::platform_gpu::parse(&raw)))
+        }
+        Ok(_) => Err(CollectionIssue::Failed(CollectionSource::Temperature)),
+        Err(_) => Err(CollectionIssue::Timeout(CollectionSource::Temperature)),
     }
 }
 
@@ -113,6 +135,17 @@ nvme|nvme0|Sensor 1|-273150|",
         assert_eq!(sensors[2].critical_c, Some(95.));
         assert_eq!(sensors[2].throttle_count, Some(405));
         assert_eq!(sensors[3].celsius, 34.9);
+    }
+
+    #[test]
+    fn gpu_thermal_zones_do_not_replace_soc_or_cpu_readings() {
+        let readings =
+            parse("zone|gpu-thermal|gpu-thermal|48500|\nzone|soc-thermal|soc-thermal|55000|");
+        assert_eq!(readings.len(), 2);
+        assert_eq!(readings[0].id, "gpu_zone:gpu-thermal");
+        assert_eq!(readings[0].celsius, 48.5);
+        assert_eq!(readings[1].id, "soc:SoC");
+        assert_eq!(cpu_max(&readings), None);
     }
 
     #[test]

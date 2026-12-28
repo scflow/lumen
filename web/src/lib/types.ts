@@ -79,6 +79,7 @@ export interface HostSnapshot {
   disk_io: DiskIoSnapshot;
   network: NetworkSnapshot;
   gpus: GpuDevice[];
+  platform_gpus?: PlatformGpu[];
   docker: DockerSnapshot;
   ai_servers: AiServerStatus[];
 }
@@ -191,6 +192,25 @@ export interface ListeningPort {
   port: number;
   process: string | null;
   pid: number | null;
+}
+
+export interface PlatformGpu {
+  id: string;
+  name: string;
+  bus?: 'platform' | 'pci';
+  vendor?: string;
+  driver: string | null;
+  runtime_status: string | null;
+  active_ms: number | null;
+  suspended_ms: number | null;
+  current_hz: number | null;
+  min_hz: number | null;
+  max_hz: number | null;
+  frequencies_hz: number[];
+  governor: string | null;
+  util_pct?: number;
+  vram_used_bytes?: number;
+  vram_total_bytes?: number;
 }
 
 export interface GpuDevice {

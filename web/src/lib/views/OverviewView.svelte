@@ -2,6 +2,7 @@
   import { Box, Cpu, HardDrive, MemoryStick, Network } from 'lucide-svelte';
   import Sparkline from '../components/Sparkline.svelte';
   import GpuFallbackPanel from '../components/GpuFallbackPanel.svelte';
+  import PlatformGpuPanel from '../components/PlatformGpuPanel.svelte';
   import { fmtBytes, fmtSpeed, fmtUptime, fmtVram, sevColor } from '../format';
   import { i18n } from '../i18n.svelte';
   import { store } from '../store.svelte';
@@ -130,6 +131,9 @@
     </section>
 
     <!-- GPU Hardware Panel -->
+    {#each snap.platform_gpus ?? [] as gpu (gpu.id)}
+      <PlatformGpuPanel {gpu} compact />
+    {/each}
     {#if snap.gpus.length > 0}
       <section class="card overflow-hidden">
         <div class="card-header">

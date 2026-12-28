@@ -61,6 +61,9 @@ pub struct HostSnapshot {
     pub disk_io: DiskIoSnapshot,
     pub network: NetworkSnapshot,
     pub gpus: Vec<GpuDevice>,
+    /// Linux sysfs or Windows adapter inventory, separate from indexed NVML time series.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platform_gpus: Vec<PlatformGpu>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_fallback: Option<GpuFallback>,
     /// Only attached on a hardware scan. Older agents omit it.
@@ -291,7 +294,67 @@ pub struct HardwareDevice {
 pub struct HardwareScan {
     pub system: BTreeMap<String, String>,
     /// Absent groups were unreadable. Only a complete group can confirm a removal.
+    #[serde(deserialize_with = "inventory_groups")]
     pub groups: BTreeMap<HardwareKind, Vec<HardwareDevice>>,
+}
+
+/// Windows root-enumerated and software display outputs can appear and
+/// disappear with remote sessions. Only apply this to display devices.
+pub fn is_virtual_display(id: &str) -> bool {
+    id.split_once('\\').is_some_and(|(bus, _)| {
+        bus.eq_ignore_ascii_case("ROOT") || bus.eq_ignore_ascii_case("SWD")
+    })
+}
+
+// The local CIM probe and older agents both enter through HardwareScan.
+// Keep a successfully read but empty group distinct from a failed scan.
+fn inventory_groups<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<HardwareKind, Vec<HardwareDevice>>, D::Error> {
+    let mut groups = BTreeMap::<HardwareKind, Vec<HardwareDevice>>::deserialize(deserializer)?;
+    if let Some(gpus) = groups.get_mut(&HardwareKind::Gpu) {
+        gpus.retain(|gpu| !is_virtual_display(&gpu.id));
+    }
+    Ok(groups)
+}
+
+/// Earlier agents supplied only Arm platform devices.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuBus {
+    #[default]
+    Platform,
+    Pci,
+}
+
+fn legacy_gpu_vendor() -> String {
+    "Arm".into()
+}
+
+/// Runtime PM includes idle time. Only a driver load counter supplies utilization.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlatformGpu {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub bus: GpuBus,
+    #[serde(default = "legacy_gpu_vendor")]
+    pub vendor: String,
+    pub driver: Option<String>,
+    pub runtime_status: Option<String>,
+    pub active_ms: Option<u64>,
+    pub suspended_ms: Option<u64>,
+    pub current_hz: Option<u64>,
+    pub min_hz: Option<u64>,
+    pub max_hz: Option<u64>,
+    pub frequencies_hz: Vec<u64>,
+    pub governor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub util_pct: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_used_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_total_bytes: Option<u64>,
 }
 
 /// Kernel inventory is separate from telemetry. A device minor is not an NVML
@@ -841,10 +904,9 @@ impl HostSnapshot {
 
     pub fn to_summary(&self, name: &str, mode: HostMode, online: bool) -> HostSummary {
         let pt = self.to_metric_point();
-        let gpu_count =
-            self.gpus
-                .len()
-                .max(self.gpu_fallback.as_ref().map_or(0, |f| f.devices.len())) as u32;
+        let gpu_count = (self.gpus.len()
+            .max(self.gpu_fallback.as_ref().map_or(0, |f| f.devices.len()))
+            + self.platform_gpus.len()) as u32;
         HostSummary {
             id: self.host_id.clone(),
             name: name.to_string(),
@@ -858,7 +920,12 @@ impl HostSnapshot {
             mem_pct: Some(self.memory.used_pct),
             gpu_count,
             gpu_fallback_kind: self.gpu_fallback.as_ref().map(|f| f.kind),
-            gpu_util_max: pt.gpu_util_max,
+            gpu_util_max: self
+                .platform_gpus
+                .iter()
+                .filter_map(|g| g.util_pct)
+                .chain(pt.gpu_util_max)
+                .reduce(f32::max),
             vram_used_mb: pt.vram_used_mb,
             vram_total_mb: pt.vram_total_mb,
             disk_read_mb_s: self
@@ -975,6 +1042,7 @@ mod tests {
             collection_issues: vec![],
             temperatures: vec![],
             gpu_fallback: None,
+            platform_gpus: vec![],
             hardware: None,
             cpu: CpuSnapshot {
                 usage_pct: 42.5,

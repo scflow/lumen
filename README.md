@@ -61,6 +61,8 @@ Get the [latest Windows x64 release](https://github.com/scflow/lumen/releases/la
 
 ## Windows builds and releases
 
+The Windows desktop app includes the same SSH probe and GPU views as the ARM64 Hub. Local Windows monitoring uses NVML for live NVIDIA readings. The background CIM inventory also supplies PCI adapter names and driver versions, including AMD and Intel. These appear after the first successful hardware scan. Lumen excludes Windows ROOT and SWD display outputs from GPU monitoring, hardware inventory and the change timeline. See the [GPU support matrix](docs/linux-gpu-detection.zh-CN.md) for driver-specific limits.
+
 Use PowerShell 7 at the repository root. Install the web dependencies once with `npm ci --prefix web`. The build script reads the version from Tauri, checks the Rust workspace and web package versions, then builds the embedded frontend and desktop application.
 
 ```powershell
@@ -102,7 +104,7 @@ Replace `N1` with the SSH alias for your board. On the board as root, change int
 
 ```bash
 set -eu
-version=v0.3.8
+version=v0.3.11
 sha256sum -c lumen-hub.sha256
 useradd --system --user-group --home-dir /var/lib/lumen --no-create-home --shell /usr/sbin/nologin lumen
 install -d /opt/lumen/releases/"$version"
@@ -136,6 +138,20 @@ On the workstation, run `ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:19800:
 The supplied profile samples locally every 10 seconds and polls SSH hosts every 15 seconds. `LUMEN_FLUSH_SECS` sets the metric commit interval (1–300 seconds, default 5, profile 120). A batch of 128 samples commits sooner. Graceful shutdown flushes pending data. Power loss can discard uncommitted samples. Retention is at least 7 days and removes whole weekly files, so allow space for roughly two weeks at the 7-day setting. Archive completed shards separately if you need them longer.
 
 The ARM profile sets `LUMEN_SSH_PERSISTENT=1` to keep one SSH shell per monitored host. Lumen sends each built-in collection script when the shell starts or the probe changes. Later samples reuse the script in memory. No agent or script file is installed on the monitored machine. Timeout, disconnect and host removal discard the shell. Connection tests, on-demand scans and Docker actions run separately. To enable this on an existing installation, set the variable in `/etc/lumen/lumen.env` and restart `lumen-hub`. Set it to `0` to restore one SSH invocation per poll. Installations without this variable keep the original behavior.
+
+### Temperature monitoring on Armbian
+
+Open **Views → Temperature** and select the local host. On a Phicomm N1, the Amlogic hardware monitor and the CPU thermal zone can report the same SoC sensor. Lumen displays it once. The 15-minute chart follows the 10-second local sampling interval in the ARM profile. Missing readings leave gaps. Earlier GPU core readings stay available after an upgrade. New sensors start their history with the first successful sample.
+
+Install Python 3 on the box for the hardware inventory and on monitored Linux machines for the hardware and GPU probes. The SoC probe reads sysfs directly through the shell. Keep `ProtectSystem=strict` enabled when using the N1 SSH profile. When systemd exposes a read-only view of the filesystem to the service, Lumen checks PID 1's mount information for the same root device and path.
+
+### GPU monitoring on Linux
+
+For the Phicomm N1, open **Views → GPU** to see the Mali-450, its Lima driver, runtime power state, cumulative awake and suspended times, and the clock settings reported by devfreq. The panel shows live readings only. The hardware inventory records device and driver changes. The probe shares the temperature sampling shell for local and SSH hosts. No render group membership or GPU profiling is required.
+
+A sleeping device can retain a reported clock setting. Awake time includes idle time. **Temperature** shows GPU thermal zones separately from the SoC sensor when the kernel exposes them.
+
+The same read-only probe recognizes Mali, Adreno, VideoCore V3D, Tegra, PowerVR and Vivante devices, as well as PCI GPUs bound to amdgpu, radeon, i915, xe or nouveau. Available fields depend on the driver. Selected Rockchip, KGSL and Jetson kernels expose load counters. AMDGPU can report utilization and VRAM, and Intel can report clock readings. Missing readings stay hidden. Proprietary NVIDIA telemetry continues to use NVML. See the [driver matrix and verification plan](docs/linux-gpu-detection.zh-CN.md).
 
 ### Private HTTPS gateways
 
@@ -190,7 +206,7 @@ Build and transfer a fresh version, then run the following from the new staging 
 
 ```bash
 set -eu
-version=v0.3.8  # replace with the new build version
+version=v0.3.11  # replace with the new build version
 sha256sum -c lumen-hub.sha256
 previous=$(readlink /opt/lumen/current)
 mkdir /opt/lumen/releases/"$version"

@@ -75,6 +75,9 @@ def device(identity, name, data):
 
 
 def pci_devices(deadline):
+    if not (SYS / "bus/pci").exists() and (SYS / "bus/platform/devices").is_dir():
+        # The Hub merges platform GPUs separately on boards built without PCI.
+        return [], []
     labels = {}
     for line in command(deadline, "lspci", "-D").splitlines():
         address, _, label = line.partition(" ")

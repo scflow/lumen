@@ -30,7 +30,7 @@ use tracing::{debug, info, warn};
 mod session;
 use session::Probe;
 
-const DETECT_SCRIPT: &str = r#"
+const DETECT_SCRIPT: &str = concat!(r#"
 echo "HOST=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo unknown)"
 echo "ARCH=$(uname -m 2>/dev/null || echo unknown)"
 if [ -r /etc/os-release ]; then
@@ -41,9 +41,18 @@ if [ -r /etc/os-release ]; then
 fi
 command -v ubus >/dev/null 2>&1 && echo "HAS_UBUS=1" || true
 command -v docker >/dev/null 2>&1 && echo "HAS_DOCKER=1" || true
-([ -e /dev/nvidiactl ] || [ -d /proc/driver/nvidia/gpus ] || command -v nvidia-smi >/dev/null 2>&1) && echo "HAS_GPU=1" || true
+# A leftover nvidia-smi installation alone does not establish a GPU.
+if [ -e /dev/nvidiactl ] || { [ -e /dev/dxg ] && command -v nvidia-smi >/dev/null 2>&1; }; then
+  echo "HAS_GPU=1"
+else
+  for info in /proc/driver/nvidia/gpus/*/information; do
+    if [ -f "$info" ]; then echo "HAS_GPU=1"; break; fi
+  done
+fi
+lumen_detect_only=1
+"#, include_str!("../../collector/src/platform_gpu.sh"), r#"
 exit 0
-"#;
+"#);
 
 const OPENWRT_PROBE_SCRIPT: &str = concat!(r#"#!/bin/sh
 [ -r /usr/share/libubox/jshn.sh ] || { echo 'missing jshn.sh' >&2; exit 1; }
@@ -66,7 +75,7 @@ json_add_string devices "$(ubus -S -t 3 call network.device status 2>/dev/null)"
 json_add_string interfaces "$(ubus -S -t 3 call network.interface dump 2>/dev/null)"
 json_add_string disks "$(df -kPT 2>/dev/null)"
 json_add_string temperature "$(
-"#, include_str!("../../collector/src/temperatures.sh"), r#"
+"#, include_str!("../../collector/src/temperatures.sh"), "\n", include_str!("../../collector/src/platform_gpu.sh"), r#"
 )"
 json_dump
 "#);
@@ -141,7 +150,7 @@ probe NET 2 cat /proc/net/dev
 
 echo "===TEMP==="
 probe TEMP 2 sh -s <<'TEMP'
-"#, include_str!("../../collector/src/temperatures.sh"), r#"
+"#, include_str!("../../collector/src/temperatures.sh"), "\n", include_str!("../../collector/src/platform_gpu.sh"), r#"
 TEMP
 
 echo "===PROCS==="
@@ -488,7 +497,8 @@ fn connection_result(result: Result<(String, u32)>) -> HostTestResult {
                 .unwrap_or_else(|| os_family.clone());
             let hostname = kv.get("HOST").cloned().filter(|s| !s.is_empty());
             let has_docker = kv.get("HAS_DOCKER").map(|s| s == "1").unwrap_or(false);
-            let has_gpu = kv.get("HAS_GPU").map(|s| s == "1").unwrap_or(false);
+            let has_gpu = kv.get("HAS_GPU").is_some_and(|s| s == "1")
+                || !lumen_collector::platform_gpu::parse(&out).is_empty();
             let arch = kv.get("ARCH").cloned().unwrap_or_default();
 
             HostTestResult {
@@ -1012,6 +1022,7 @@ async fn poll_openwrt(
         os_name,
         os_family: "openwrt".into(),
         temperatures,
+        platform_gpus: lumen_collector::platform_gpu::parse(raw["temperature"].as_str().unwrap_or("")),
         boot_id: raw["boot_id"].as_str().map(str::to_owned),
         root_read_only: None,
         collection_issues: vec![],
@@ -1225,9 +1236,8 @@ fn parse_linux_snapshot(
         sections.get("CPU_END").map(|s| s.as_str()).unwrap_or(""),
     );
 
-    let temperatures = lumen_collector::temperatures::parse(
-        sections.get("TEMP").map(String::as_str).unwrap_or(""),
-    );
+    let sensors = sections.get("TEMP").map(String::as_str).unwrap_or("");
+    let temperatures = lumen_collector::temperatures::parse(sensors);
     let temp_c = lumen_collector::temperatures::cpu_max(&temperatures);
 
     // Memory breakdown
@@ -1334,6 +1344,7 @@ fn parse_linux_snapshot(
         os_family,
         collection_issues,
         temperatures,
+        platform_gpus: lumen_collector::platform_gpu::parse(sensors),
         gpu_fallback: None,
         hardware: if interrupted_tag == "HARDWARE" || sections.contains_key("ISSUE_HARDWARE") {
             Some(Default::default())
@@ -2357,6 +2368,102 @@ mod tests {
     }
 
     #[test]
+    fn ssh_detection_uses_the_same_classifier_as_polling() {
+        let detect = |s: &str| connection_result(Ok((format!("HOST=board\n{s}\n"), 3))).has_gpu;
+        assert!(detect("HAS_GPU=1"));
+        assert!(detect("sysgpu|render|adreno|qcom,adreno|"));
+        assert!(detect("sysgpu|0000:02:00.0|xe||8086:1234"));
+        assert!(!detect("sysgpu|display|msm|qcom,mdss|"));
+        assert!(!detect("sysgpu|display|mali-dp|arm,mali-dp550|"));
+    }
+
+    #[test]
+    fn mixed_sysfs_and_nvml_host_has_distinct_devices_and_stable_inventory() -> Result<()> {
+        use crate::{hardware::Monitor, storage::Storage};
+        let dir = std::env::temp_dir().join(format!("lumen-mixed-{}", uuid::Uuid::new_v4()));
+        let db = Storage::open(&dir)?;
+        let mut monitor = Monitor::default();
+        let nvml = serde_json::json!({"gpus": [{
+            "name": "A800", "index": 0, "uuid": "GPU-A", "util_pct": 20.,
+            "vram_used_mb": 1024., "vram_total_mb": 81920., "processes": [], "throttle_reasons": []
+        }]});
+        let scan = serde_json::json!({"groups": {"gpu": [
+            {"id":"0000:01:00.0", "name":"AMD", "fields":{"driver":"amdgpu","model":"Radeon"}},
+            {"id":"0000:02:00.0", "name":"A800", "fields":{"driver":"nvidia"}}
+        ]}});
+        let sample = format!("{CORE_SAMPLE}===TEMP===\n\
+            sysgpu|engine|adreno|qcom,adreno-650.2 qcom,adreno||state=active\n\
+            sysgpu|0000:01:00.0|amdgpu||1002:7480|state=active|busy=49|used=0|total=8589934592\n\
+            ===GPU_NVML===\n{nvml}\n===HARDWARE===\n{scan}\n===END===\n");
+        let mut s = parse_sample(&sample, false)?;
+        let summary = s.to_summary("node", HostMode::Ssh, true);
+        assert_eq!(summary.gpu_count, 3);
+        assert_eq!(summary.gpu_util_max, Some(49.));
+        assert_eq!(s.to_gpu_points().len(), 1);
+        assert_eq!(s.to_metric_point().gpu_util_max, Some(20.));
+        assert!(s.temperatures.is_empty());
+        assert!(monitor.observe(&db, &s)?.is_empty());
+        let report = monitor.report(&db, "node")?;
+        let cards = &report["baseline"]["groups"]["gpu"];
+        assert_eq!(cards.as_object().unwrap().len(), 3);
+        assert_eq!(cards["platform:engine"]["fields"]["vendor"], "Qualcomm");
+        assert_eq!(cards["0000:01:00.0"]["name"], "Radeon");
+        let writes = db.meta.lock().unwrap().total_changes();
+        s.platform_gpus[1].util_pct = Some(0.);
+        s.platform_gpus[1].vram_used_bytes = Some(100);
+        assert!(monitor.observe(&db, &s)?.is_empty());
+        assert_eq!(db.meta.lock().unwrap().total_changes(), writes);
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mali_telemetry_is_separate_from_nvml_and_only_inventory_changes_persist() -> Result<()> {
+        use crate::{hardware::Monitor, storage::Storage};
+        let dir = std::env::temp_dir().join(format!("lumen-mali-{}", uuid::Uuid::new_v4()));
+        let db = Storage::open(&dir)?;
+        let mut monitor = Monitor::default();
+        let sample = format!("{CORE_SAMPLE}===TEMP===\nzone|cpu-thermal|cpu-thermal|57000|\n\
+            mali|d00c0000.gpu|arm,mali-450|lima|suspended|248|102270518|125000000|125000000|744000000|125000000 744000000|simple_ondemand\n\
+            ===HARDWARE===\n{{\"groups\":{{\"gpu\":[]}}}}\n===END===\n");
+        let mut s = parse_sample(&sample, false)?;
+        let gpu = &s.platform_gpus[0];
+        assert_eq!(gpu.name, "Arm Mali-450");
+        assert_eq!(gpu.current_hz, Some(125000000));
+        assert_eq!(gpu.max_hz, Some(744000000));
+        assert_eq!(gpu.runtime_status.as_deref(), Some("suspended"));
+        assert_eq!(gpu.active_ms, Some(248));
+        assert_eq!(s.temperatures.len(), 1);
+        assert_eq!(s.temperatures[0].id, "soc:SoC");
+        assert!(s.gpus.is_empty() && s.gpu_fallback.is_none());
+        assert!(s.to_gpu_points().is_empty());
+        let summary = s.to_summary("N1", HostMode::Ssh, true);
+        assert_eq!(summary.gpu_count, 1);
+        assert!(summary.gpu_util_max.is_none());
+        assert!(s.to_metric_point().vram_total_mb.is_none());
+        assert!(monitor.observe(&db, &s)?.is_empty());
+        let writes = db.meta.lock().unwrap().total_changes();
+        s.platform_gpus[0].current_hz = Some(744000000);
+        s.platform_gpus[0].runtime_status = Some("active".into());
+        assert!(monitor.observe(&db, &s)?.is_empty());
+        s.platform_gpus.clear();
+        s.collection_issues.push(CollectionIssue::Timeout(CollectionSource::Temperature));
+        for _ in 0..2 {
+            assert!(monitor.observe(&db, &s)?.is_empty());
+        }
+        assert_eq!(db.meta.lock().unwrap().total_changes(), writes);
+        let report = monitor.report(&db, "node")?;
+        let baseline = &report["baseline"];
+        assert_eq!(baseline["groups"]["gpu"]["platform:d00c0000.gpu"]["fields"]["driver"], "lima");
+        assert!(baseline["system"].get("nvidia_driver").is_none());
+        assert!(baseline["system"].get("telemetry").is_none());
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn socket_counters_reset_after_loss_or_reboot() -> Result<()> {
         let state = crate::ring::RingStore::new();
         state.ensure_host(&ssh_host());
@@ -2449,6 +2556,62 @@ mod tests {
         assert!(truncated.collection_issues.is_empty());
         monitor.observe(&db, &truncated)?;
         assert_eq!(writes(), after);
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn windows_software_displays_do_not_create_inventory_changes_or_missing_alerts() -> Result<()> {
+        use crate::{hardware::Monitor, storage::Storage};
+        use lumen_core::{HardwareKind, HardwareScan};
+        use serde_json::json;
+
+        let path = std::env::temp_dir().join(format!("lumen-displays-{}", uuid::Uuid::new_v4()));
+        let db = Storage::open(&path)?;
+        let mut s = parse_sample(CORE_SAMPLE, false)?;
+        let physical = |id: &str| json!({"id":id,"name":"RTX 3090","fields":{}});
+        let one = physical(r"PCI\VEN_10DE&DEV_2204\1");
+        let two = physical(r"PCI\VEN_10DE&DEV_2204\2");
+        let virtual_id = r"ROOT\DISPLAY\0000";
+        let output = json!({"id":virtual_id,"name":"Software output","fields":{}});
+        let software = json!({"id":r"sWd\Remote\1","name":"Remote display","fields":{}});
+        let scan: HardwareScan = serde_json::from_value(json!({"groups":{
+            "gpu":[one, two, output, software],
+            "network":[{"id":r"ROOT\NET\0000","name":"Network","fields":{}}]
+        }}))?;
+        assert_eq!(scan.groups[&HardwareKind::Gpu].len(), 2);
+        assert_eq!(scan.groups[&HardwareKind::Network].len(), 1);
+        s.hardware = Some(scan);
+        let mut monitor = Monitor::default();
+        monitor.observe(&db, &s)?;
+
+        // Seed an older database containing an output and its previous driver change.
+        let mut saved = monitor.report(&db, "node")?["baseline"].take();
+        saved["groups"]["gpu"][virtual_id] = output.clone();
+        {
+            let conn = db.meta.lock().unwrap();
+            conn.execute("UPDATE hardware_state SET data=? WHERE host_id='node'", [saved.to_string()])?;
+            for id in [virtual_id, one["id"].as_str().unwrap()] {
+                let change = json!({"group":"gpu","device_id":id,"action":"changed"});
+                conn.execute("INSERT INTO hardware_changes(host_id,data) VALUES('node',?)", [change.to_string()])?;
+            }
+            monitor = Monitor::load(&conn)?;
+        }
+        let writes = db.meta.lock().unwrap().total_changes();
+        for _ in 0..2 {
+            assert!(monitor.observe(&db, &s)?.is_empty());
+        }
+        let report = monitor.report(&db, "node")?;
+        assert_eq!(report["baseline"]["groups"]["gpu"].as_object().unwrap().len(), 2);
+        assert_eq!(report["history"].as_array().unwrap().len(), 1);
+        assert_eq!(report["history"][0]["device_id"], one["id"]);
+        assert_eq!(db.meta.lock().unwrap().total_changes(), writes);
+
+        // An inventory with only virtual outputs is a complete, empty GPU scan.
+        s.hardware = Some(serde_json::from_value(json!({"groups":{"gpu":[output]}}))?);
+        assert!(monitor.observe(&db, &s)?.is_empty());
+        assert_eq!(monitor.observe(&db, &s)?.len(), 2);
         drop(db);
         std::fs::remove_dir_all(path)?;
         Ok(())

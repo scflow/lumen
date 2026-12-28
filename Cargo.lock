@@ -2511,7 +2511,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lumen-agent"
-version = "0.3.8"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "lumen-collector",
@@ -2524,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-collector"
-version = "0.3.8"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "bollard",
@@ -2542,14 +2542,14 @@ dependencies = [
 
 [[package]]
 name = "lumen-core"
-version = "0.3.8"
+version = "0.3.11"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "lumen-desktop"
-version = "0.3.8"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "lumen-hub",
@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-hub"
-version = "0.3.8"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "axum",

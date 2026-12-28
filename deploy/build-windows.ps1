@@ -41,7 +41,8 @@ $env:CARGO_TARGET_DIR = Join-Path $root "target/v$version"
 $env:CARGO_BUILD_BUILD_DIR = Join-Path $root 'target'
 Push-Location -LiteralPath $desktop
 try {
-    $options = if ($NoBundle) { @('--no-bundle') } else { @('--bundles','nsis,msi') }
+    # Preserve a single option as one argument when splatting it into tauri.cmd.
+    [string[]]$options = if ($NoBundle) { '--no-bundle' } else { '--bundles','nsis,msi' }
     & "$root/web/node_modules/.bin/tauri.cmd" build --ci @options -- --locked
     if ($LASTEXITCODE -ne 0) { throw 'Tauri build failed.' }
     if ($Sign) { & "$PSScriptRoot/sign-windows-release.ps1" -NotesFile $notes }

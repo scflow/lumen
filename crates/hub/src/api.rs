@@ -280,7 +280,10 @@ async fn get_temperatures(
 ) -> Response {
     let hot = state.ring.temperatures(&id);
     let storage = state.storage.clone();
-    match tokio::task::spawn_blocking(move || storage.query_temperatures(&id, &q.range, &hot)).await {
+    let local_secs = state.local_sample_secs;
+    match tokio::task::spawn_blocking(move || {
+        storage.query_temperatures(&id, &q.range, local_secs, &hot)
+    }).await {
         Ok(Ok(history)) => Json(history).into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

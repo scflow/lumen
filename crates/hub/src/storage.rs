@@ -1207,7 +1207,7 @@ mod tests {
         }];
 
         store.flush_batch(&batch).unwrap();
-        let thermal = store.query_temperatures("local", "1h", &[]).unwrap();
+        let thermal = store.query_temperatures("local", "1h", 2, &[]).unwrap();
         assert_eq!(thermal.series["cpu:0"].events, 3);
         assert_eq!(thermal.series["gpu:0"].peak, 65.);
         let hist = store

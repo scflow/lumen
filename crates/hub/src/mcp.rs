@@ -68,7 +68,7 @@ async fn handle_rpc(
                 },
                 {
                     "name": "get_gpu_status",
-                    "description": "Get live NVIDIA GPU metrics (VRAM, temperature, power, processes) for a host.",
+                    "description": "Get GPU devices, Windows adapter inventory, and NVML or Linux sysfs readings for power state, clocks, utilization and VRAM where available.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -136,6 +136,7 @@ fn call_tool(state: &AppState, params: &Value) -> Result<Value, (i32, String)> {
         "get_gpu_status" => match state.ring.latest(host_id) {
             Some(snap) => json!({
                 "host_id": host_id, "gpus": snap.gpus, "gpu_fallback": snap.gpu_fallback,
+                "platform_gpus": snap.platform_gpus,
             }),
             None => return Err((-32004, format!("Host '{host_id}' not found"))),
         },

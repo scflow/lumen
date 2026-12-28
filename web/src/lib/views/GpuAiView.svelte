@@ -2,6 +2,7 @@
   import { Activity, ChevronRight, Cpu, Eye, EyeOff, MemoryStick, Thermometer, Zap } from 'lucide-svelte';
   import GpuDetailDrawer from '../components/GpuDetailDrawer.svelte';
   import GpuFallbackPanel from '../components/GpuFallbackPanel.svelte';
+  import PlatformGpuPanel from '../components/PlatformGpuPanel.svelte';
   import MiniMetricSpark from '../components/MiniMetricSpark.svelte';
   import StackedAreaChart from '../components/StackedAreaChart.svelte';
   import SyncChart from '../components/SyncChart.svelte';
@@ -305,16 +306,19 @@
 </script>
 
 <div class="view-stack">
+  {#each snap?.platform_gpus ?? [] as gpu (gpu.id)}
+    <PlatformGpuPanel {gpu} />
+  {/each}
   {#if snap?.gpu_fallback && !overview}
     {#key snap.host_id}
       <GpuFallbackPanel fallback={snap.gpu_fallback} detailed />
     {/key}
-  {:else if !snap || !overview}
+  {:else if !snap || (!overview && !snap.platform_gpus?.length)}
     <div class="card flex min-h-56 flex-col items-center justify-center gap-3 p-6 text-center text-[var(--ink-muted)]">
       <Cpu size={32} strokeWidth={1.4} />
       {i18n.t(!snap ? 'common.collecting' : snap.collection_issues?.some(i => i.source === 'gpu' || i.source === 'partial') ? 'probe.empty' : 'overview.no_gpu')}
     </div>
-  {:else}
+  {:else if overview}
     <section class="card overflow-hidden">
       <div class="card-header">
         <h2 class="min-w-0 [overflow-wrap:anywhere]">{overview.modelLabel}</h2>

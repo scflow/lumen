@@ -39,7 +39,8 @@
     general:i18n.t('nav.settings'),rules:i18n.t('alerts.rules'),notifications:tr('通知','Notifications'),
     items:tr('通知项目','Event notifications'),channels:tr('通知渠道','Notification channels'),deliveries:tr('发送记录','Delivery history')
   }[store.settingsSection]);
-  let hasHistory = $derived(historicalViews.has(store.tab));
+  const platformOnly = $derived(store.snapshot?.platform_gpus?.length && !store.snapshot.gpus.length);
+  let hasHistory = $derived(historicalViews.has(store.tab) && !(store.tab === 'gpu' && platformOnly));
   let hostScoped = $derived(store.tab !== 'hosts' && store.tab !== 'settings');
   let lastView: TabId | undefined;
 

@@ -30,7 +30,7 @@ for hw in /sys/class/hwmon/hwmon*; do
 done
 for zone in /sys/class/thermal/thermal_zone*; do
   [ -r "$zone/type" ] && IFS= read -r kind < "$zone/type" || continue
-  case "$kind" in cpu-thermal|cpu_thermal|soc-thermal|soc_thermal)
+  case "$kind" in cpu-thermal|cpu_thermal|soc-thermal|soc_thermal|gpu-thermal|gpu_thermal|gpu-therm|GPU-therm)
     IFS= read -r value < "$zone/temp" && printf 'zone|%s|%s|%s|\n' "$kind" "$kind" "$value" ;;
   esac
 done

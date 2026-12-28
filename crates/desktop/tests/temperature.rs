@@ -55,6 +55,12 @@ fn temperature_view_keeps_the_driver_warning() -> anyhow::Result<()> {
             });
             Object.assign(snapshot, {
               host_id:'testgpu', hostname:'testgpu', hardware:null, temperatures:[], processes:[],
+              platform_gpus:[
+                {id:'fb000000.gpu', name:'Arm Mali-G610', vendor:'Arm', bus:'platform', driver:'panthor',
+                 frequencies_hz:[300000000,600000000], runtime_status:'active', util_pct:37},
+                {id:'0000:04:00.0', name:'AMD GPU (0x7480)', vendor:'AMD', bus:'pci', driver:'amdgpu',
+                 frequencies_hz:[], runtime_status:'active', util_pct:0, vram_used_bytes:0, vram_total_bytes:8589934592}
+              ],
               gpu_fallback:{ kind:'matched_nvml', kernel_version:'595.91.07', library_version:'595.112.07', devices:[] },
               gpus:[{index:0,name:'GPU',uuid:'GPU-A',temp_c:61,memory_temp_c:72,vram_used_mb:420,
                      vram_total_mb:81920,processes:[],throttle_reasons:[]}]
@@ -74,6 +80,14 @@ fn temperature_view_keeps_the_driver_warning() -> anyhow::Result<()> {
             if (main.scrollWidth > main.clientWidth + 1) throw Error('overflow');
             const a = await (await fetch('/api/v1/alerts')).json();
             if (!a.active.some(e=>e.rule_id==='builtin-gpu_driver' && e.host_id==='testgpu')) throw Error('alert');
+            const gpu = await until('GPU navigation', () => [...document.querySelectorAll('.rail-body nav button')]
+              .find(item => item.textContent.trim() === '显卡'));
+            gpu.click();
+            await until('GPU panel', () => document.querySelector('main')?.textContent.includes('Arm Mali-G610'));
+            const cards = [...document.querySelectorAll('main section.card')].map(el=>el.textContent);
+            if (!cards.some(t=>t.includes('panthor') && t.includes('37%'))) throw Error('Mali load');
+            if (!cards.some(t=>t.includes('amdgpu') && t.includes('0%') && t.includes('0 B'))) throw Error('AMD idle');
+            if (main.scrollWidth > main.clientWidth + 1) throw Error('GPU overflow');
             document.title = 'lumen-result:pass';
           } catch(e) { document.title = 'lumen-result:' + e.message; }
         });
