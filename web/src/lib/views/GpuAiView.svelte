@@ -325,6 +325,13 @@
         <div class="num flex flex-wrap items-center gap-4 text-xs text-[var(--ink-muted)]">
           {#if snap.gpu_fallback?.kind === 'matched_nvml'}
             <span class="tag tag-warn">{i18n.t('gpu.compatible')} {overview.driver ?? ''}</span>
+            {#if snap.gpu_fallback.source === 'private'}
+              <span>{i18n.t('gpu.nvml_private')}</span>
+            {:else if snap.gpu_fallback.source === 'temporary'}
+              <span>{i18n.t('gpu.nvml_temporary')}</span>
+            {:else if snap.gpu_fallback.source === 'system'}
+              <span>{i18n.t('gpu.nvml_system')}</span>
+            {/if}
             {#if snap.gpu_fallback.library_version}
               <span>{i18n.t('gpu.default_nvml')} {snap.gpu_fallback.library_version}</span>
             {/if}

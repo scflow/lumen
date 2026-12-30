@@ -83,6 +83,7 @@ impl GpuCollector {
         let kind = self.fallback?;
         Some(GpuFallback {
             kind,
+            source: (kind == GpuFallbackKind::MatchedNvml).then_some(lumen_core::NvmlSource::System),
             kernel_version: kernel_version(),
             library_version: None,
             devices: if cfg!(target_os = "linux") && kind != GpuFallbackKind::MatchedNvml {

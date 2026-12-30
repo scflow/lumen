@@ -1,4 +1,4 @@
-//! An opt-in, long-lived sh channel for the built-in read-only probes only.
+//! An opt-in, long-lived sh channel for the built-in probes only.
 //! Interactive actions and streams keep using their own SSH channels.
 use super::{
     DETECT_SCRIPT, LINUX_PROBE_SCRIPT, OPENWRT_PROBE_SCRIPT, PerHostState, run_ssh_into, spawn_ssh,
@@ -29,6 +29,7 @@ pub(super) enum Probe {
 
 impl Probe {
     fn script(self) -> &'static str {
+        static LINUX: OnceLock<String> = OnceLock::new();
         static WITH_KERNEL: OnceLock<String> = OnceLock::new();
         static WITH_HARDWARE: OnceLock<String> = OnceLock::new();
         static WITH_BOTH: OnceLock<String> = OnceLock::new();
@@ -41,11 +42,19 @@ impl Probe {
         match self {
             Self::Detect => DETECT_SCRIPT,
             Self::OpenWrt => OPENWRT_PROBE_SCRIPT,
-            Self::Linux => LINUX_PROBE_SCRIPT,
-            Self::LinuxHardware => WITH_HARDWARE.get_or_init(|| with_hardware(LINUX_PROBE_SCRIPT)),
+            Self::Linux => LINUX.get_or_init(|| {
+                // Only these literal arguments can reach the remote shell.
+                let mode = match std::env::var("LUMEN_SSH_NVML_CACHE").as_deref() {
+                    Ok("0" | "false") => "off",
+                    Ok("1" | "true") => "always",
+                    _ => "auto",
+                };
+                LINUX_PROBE_SCRIPT.replace("NVML_CACHE_MODE", mode)
+            }),
+            Self::LinuxHardware => WITH_HARDWARE.get_or_init(|| with_hardware(Self::Linux.script())),
             Self::LinuxKernelHardware => WITH_BOTH.get_or_init(|| with_hardware(Self::LinuxKernel.script())),
             Self::LinuxKernel => WITH_KERNEL.get_or_init(|| {
-                LINUX_PROBE_SCRIPT.replace(
+                Self::Linux.script().replace(
                     "# KERNEL_PROBE",
                     concat!(
                         "echo '===KERNEL==='\nprobe KERNEL 2 python3 - <<'LUMEN_KERNEL'\n",

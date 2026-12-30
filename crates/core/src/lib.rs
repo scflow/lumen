@@ -375,9 +375,19 @@ pub enum GpuFallbackKind {
     MatchedNvml,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NvmlSource {
+    System,
+    Private,
+    Temporary,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuFallback {
     pub kind: GpuFallbackKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<NvmlSource>,
     pub kernel_version: Option<String>,
     pub library_version: Option<String>,
     pub devices: Vec<GpuIdentity>,

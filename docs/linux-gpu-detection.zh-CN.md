@@ -35,12 +35,14 @@ Windows 桌面版内嵌 Hub，与 ARM64 服务端使用同一套 SSH 探针、�
 | Imagination 与 Vivante | [PowerVR](https://codebrowser.dev/linux/linux/drivers/gpu/drm/imagination/pvr_drv.c.html)、[etnaviv-gpu](https://codebrowser.dev/linux/linux/drivers/gpu/drm/etnaviv/etnaviv_gpu.c.html) | 家族识别与通用读数。暂不推算每个核心的利用率 |
 | AMD PCI | amdgpu、radeon 与对应 PCI 厂商号 | amdgpu 可读 [gpu_busy_percent](https://docs.kernel.org/gpu/amdgpu/thermal.html) 与[字节单位的 VRAM](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c)。不根据 PCI 总线判定是否为独显。radeon 仅基础状态 |
 | Intel PCI | [i915](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/i915/gt/intel_gt_sysfs_pm.c) 与 [xe](https://docs.kernel.org/gpu/xe/xe_gt_freq.html) | i915 读取 `gt_act_freq_mhz`，Xe 读取 tile0 的 GT0 实际频率和上下限。请求频率与实际频率分开，暂不聚合多个 GT |
-| NVIDIA PCI | nouveau 或原有 NVML | nouveau 仅基础状态。专有驱动沿用 NVML、版本冲突恢复和进程归属 |
+| NVIDIA PCI | nouveau 或 NVML | nouveau 仅基础状态。专有驱动支持 NVML、版本冲突恢复和进程归属 |
 
 ## 面板与数据
 
 - 保留 `platform_gpus` 接口名，增加 `bus`、`vendor`、可选的 `util_pct`、`vram_used_bytes` 和 `vram_total_bytes`。旧 Agent 缺省为 Arm 平台设备。PCI 设备的完整型号以硬件清单为准。当前单次最多返回 16 个 sysfs 设备、每卡最多读取 64 个频率项。
 - 设备名称和驱动变化进入硬件基线，PCI 设备直接使用现有 PCI 清单。实时面板和主机摘要覆盖 sysfs，NVML 历史、显存合计及进程曲线保留原有口径。临时负载、频率和电源状态不触发硬件变更记录。
+- Linux SSH 采集遇到 NVIDIA 驱动版本冲突时，依次尝试同版本系统库、用户目录副本和同一用户进程仍在使用的 nvitop 私有临时库。即使 nvitop 已退出，只要其他进程仍映射原文件，探针就能验证和复用它。显卡页显示当前来源，驱动告警保留到默认库恢复。
+- 非 root 账户首次通过临时库读到所有可见卡的 UUID 和有效显存总量后，探针会尝试保存到远端的 `~/.local/share/lumen/nvml/libnvidia-ml.so.<内核驱动版本>`，已有文件不会被覆盖。之后不再依赖临时库或运行中的进程。用户目录不可写时仍可临时采集。Hub 环境变量 `LUMEN_SSH_NVML_CACHE=0` 禁止新增缓存，`1` 还会在正常采集时提前保存匹配的系统库。修改后重启 Hub 生效。
 - [RK3588](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi) 和 [RK356x](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk356x-base.dtsi) 的 `gpu-thermal` 等独立热区进入已有温度历史。它们与 NVML 核心、CPU 和 SoC 分列，不按序号绑定某一张卡。同名热区沿用温度探针的最高值合并规则。
 - [Panfrost](https://docs.kernel.org/gpu/panfrost.html) 和 [Panthor](https://docs.kernel.org/gpu/panthor.html) 的作业统计默认关闭以节电。Lumen 不会开启 profiling。若后续增加进程视图，应单独处理 [DRM fdinfo](https://docs.kernel.org/gpu/drm-usage-stats.html) 的客户标识、共享文件描述符、计数器差分和权限缺口，不能直接把进程累计时间相加当成整卡利用率。
 

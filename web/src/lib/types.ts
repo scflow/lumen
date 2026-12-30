@@ -20,6 +20,7 @@ export interface CollectionIssue {
 
 export interface GpuFallback {
   kind: 'driver_mismatch' | 'nvml_unavailable' | 'matched_nvml';
+  source?: 'system' | 'private' | 'temporary';
   kernel_version: string | null;
   library_version: string | null;
   devices: {

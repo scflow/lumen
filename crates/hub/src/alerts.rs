@@ -348,9 +348,17 @@ impl AlertEngine {
                     continue;
                 }
                 state.since = None;
-                // A working fallback is not evidence that the default GPU probe recovered.
-                let recovered = rule.metric == "collection" && complete
-                    && !(subject == "GPU" && health.is_some_and(|h| h.gpu_fallback_kind.is_some()));
+                // Restored telemetry clears collection failures only. The separate
+                // gpu_driver incident still requires two successful native samples.
+                let recovered = rule.metric == "collection"
+                    && complete
+                    && (subject != "GPU" || health.is_some_and(|h| match h.gpu_fallback_kind {
+                        None => true,
+                        Some(GpuFallbackKind::MatchedNvml) => {
+                            h.gpu_count > 0 && h.vram_total_mb.is_some_and(|mb| mb > 0.)
+                        }
+                        Some(_) => false,
+                    }));
                 if !recovered {
                     state.recovering = None;
                 }
@@ -442,6 +450,13 @@ impl AlertEngine {
                             });
                             let cause = if timeout { "超时" } else { "失败" };
                             format!("{subject} 采集{cause}，主机在线")
+                        }
+                        ("collection", false)
+                            if subject == "GPU" && health.is_some_and(|h| {
+                                h.gpu_fallback_kind == Some(GpuFallbackKind::MatchedNvml)
+                            }) =>
+                        {
+                            "GPU 采集已通过兼容 NVML 恢复，默认 NVML 仍需检查".into()
                         }
                         ("collection", false) => format!("{subject} 采集已恢复"),
                         (_, true) => format!("{subject} · {}", rule.name),
@@ -770,6 +785,18 @@ mod tests {
             assert!(engine.health(&host, &rules, ts).is_empty());
         }
         assert_eq!(storage.list_alert_events(true)?.len(), 1);
+        host.gpu_count = 4;
+        host.vram_total_mb = Some(327680.);
+        host.last_seen_ms = 101_000;
+        assert!(engine.health(&host, &rules, 101_000).is_empty());
+        assert!(engine.health(&host, &rules, 101_500).is_empty());
+        host.last_seen_ms = 102_000;
+        let restored = engine.health(&host, &rules, 102_000);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].rule_id, "builtin-collection");
+        assert_eq!(restored[0].severity, "resolved");
+        assert!(restored[0].message.contains("兼容 NVML"));
+        assert!(storage.list_alert_events(true)?.is_empty());
         drop(engine);
         drop(storage);
         std::fs::remove_dir_all(path)?;

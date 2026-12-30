@@ -94,22 +94,26 @@ class GpuProbeTest(unittest.TestCase):
             self.assertIsNone(gpu.active_nvitop_nvml("595.91.07"))
             path.assert_not_called()
 
-    def test_public_directory_and_replaced_inode_block_reuse(self):
+    def test_workers_can_keep_a_private_mapping_alive_but_not_bypass_inode_checks(self):
         proc = Mock(name="proc")
         proc.name = "42"
         proc.stat.return_value.st_uid = 1000
         mapping = "100-200 r-xp 0 08:01 23 /tmp/nvitop-595.91.07.xyz/lib/libnvidia-ml.so.1\n"
         comm, maps = Mock(), Mock()
-        comm.read_bytes.return_value = b"nvitop\n"
+        comm.read_bytes.return_value = b"pt_data_worker\n"
         maps.open.side_effect = lambda **_: io.StringIO(mapping)
         proc.__truediv__ = Mock(side_effect=lambda name: comm if name == "comm" else maps)
-        with patch.object(gpu, "Path") as path, patch.object(gpu, "load") as load, \
+        with patch.object(gpu, "Path") as path, \
+                patch.object(gpu, "load", return_value=nvml(b"595.91.07")) as load, \
                 patch.object(gpu.os, "geteuid", return_value=1000, create=True), \
                 patch.object(gpu.os, "getuid", return_value=1000, create=True), \
                 patch.object(gpu.os.path, "realpath", side_effect=lambda p: p), \
-                patch("builtins.open") as opened, patch.object(gpu.os, "fstat") as stat:
+                patch.object(gpu.os, "major", return_value=8, create=True), \
+                patch.object(gpu.os, "minor", return_value=1, create=True), \
+                patch.object(gpu, "open_library") as opened, patch.object(gpu.os, "fstat") as stat:
             path.return_value.iterdir.return_value = [proc]
             folder = path.return_value.parents[1].stat.return_value
+            path.return_value.parent.stat.return_value.st_uid = 1000
             folder.st_uid, folder.st_mode = 1000, 0o755
             self.assertIsNone(gpu.active_nvitop_nvml("595.91.07"))
             opened.assert_not_called()
@@ -118,6 +122,105 @@ class GpuProbeTest(unittest.TestCase):
             self.assertIsNone(gpu.active_nvitop_nvml("595.91.07"))
             stat.assert_called_once()
             load.assert_not_called()
+            stat.return_value.st_ino = 23
+            self.assertEqual(gpu.active_nvitop_nvml("595.91.07")[1], 4)
+            load.assert_called_once()
+            proc.stat.return_value.st_uid = 1001
+            self.assertIsNone(gpu.active_nvitop_nvml("595.91.07"))
+            load.assert_called_once()
+
+    def test_cache_is_saved_once_then_no_process_is_needed(self):
+        driver = "595.91.07"
+        readings = [{"uuid": "GPU-A", "vram_total_mb": 81920}]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(gpu, "user_id", return_value=1000), \
+                patch.object(gpu, "kernel_version", return_value=driver), \
+                patch.object(gpu, "private_path") as location, \
+                patch.object(gpu, "mapped_files") as maps:
+            target = Path(tmp) / ("libnvidia-ml.so." + driver)
+            location.return_value = target
+            original = Path(tmp) / "libnvidia-ml.so.1"
+            original.write_bytes(b"driver-library")
+            with original.open("rb") as f:
+                maps.return_value = [f]
+                self.assertTrue(gpu.cache_verified(driver, {"source":"temporary"}, readings, 1, "auto"))
+            original.unlink()
+            self.assertEqual(target.read_bytes(), b"driver-library")
+            self.assertFalse(gpu.cache_verified(driver, None, readings, 1, "always"))
+            maps.assert_called_once()
+            with patch.object(gpu, "open_library", side_effect=lambda path, *_: path.open("rb")), \
+                    patch.object(gpu, "load", side_effect=[None, nvml(driver.encode())]), \
+                    patch.object(gpu, "active_nvitop_nvml") as scan:
+                result, source = gpu.matching_nvml(driver)
+                self.assertEqual(source, "private")
+                self.assertEqual(result[1:], (4, driver))
+                scan.assert_not_called()
+
+    def test_existing_manual_library_is_never_replaced_even_during_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "manual"
+            target.write_bytes(b"manual")
+            source = Path(tmp) / "candidate"
+            source.write_bytes(b"new")
+            with source.open("rb") as f, self.assertRaises(FileExistsError):
+                gpu.publish_library(f, target)
+            self.assertEqual(target.read_bytes(), b"manual")
+            self.assertEqual(set(Path(tmp).iterdir()), {target, source})
+
+    def test_cache_requires_verified_complete_sample_and_writable_home(self):
+        driver = "595.91.07"
+        readings = [{"uuid":"GPU-A", "vram_total_mb":81920}]
+        temporary = {"source":"temporary"}
+        with patch.object(gpu, "user_id", return_value=1000), \
+                patch.object(gpu, "kernel_version", return_value=driver), \
+                patch.object(gpu, "private_path", side_effect=PermissionError()) as location:
+            for version, source, data, count, mode in [
+                    (driver, temporary, readings, 1, "off"),
+                    (driver, None, readings, 1, "auto"),
+                    (driver, temporary, readings, 2, "auto"),
+                    ("555.1", temporary, readings, 1, "auto"),
+                    (driver, temporary, [{"uuid": "GPU-A"}], 1, "auto"),
+                    (driver, {"source":"private"}, readings, 1, "always")]:
+                self.assertFalse(gpu.cache_verified(version, source, data, count, mode))
+            location.assert_not_called()
+            self.assertFalse(gpu.cache_verified(driver, temporary, readings, 1, "auto"))
+            location.assert_called_once()
+
+    def test_no_default_library_still_uses_a_matching_copy(self):
+        driver = "595.91.07"
+        with patch.object(gpu, "load", return_value=None), \
+                patch.object(gpu, "kernel_version", return_value=driver), \
+                patch.object(gpu, "loaded_version", return_value=None), \
+                patch.object(gpu, "matching_nvml", return_value=((Mock(), 4, driver), "private")):
+            result, status = gpu.probe()
+            self.assertEqual(result[1:], (4, driver))
+            self.assertEqual(status["source"], "private")
+
+    def test_healthy_cache_requires_opt_in_and_uses_own_system_mapping(self):
+        driver = "595.91.07"
+        readings = [{"uuid": "GPU-A", "vram_total_mb": 81920}]
+        with patch.object(gpu, "user_id", return_value=1000), \
+                patch.object(gpu, "kernel_version", return_value=driver), \
+                patch.object(gpu, "private_path", side_effect=[None, Path("target")]), \
+                patch.object(gpu, "mapped_files", return_value=["source"]) as maps, \
+                patch.object(gpu, "publish_library", return_value=True) as publish:
+            self.assertFalse(gpu.cache_verified(driver, None, readings, 1, "auto"))
+            maps.assert_not_called()
+            self.assertTrue(gpu.cache_verified(driver, None, readings, 1, "always"))
+            maps.assert_called_once_with(Path("/proc/self"), driver, system=True)
+            publish.assert_called_once_with("source", Path("target"))
+
+    def test_private_cache_rejects_foreign_or_writable_library_before_loading(self):
+        with patch.object(gpu.os, "O_NOFOLLOW", 0, create=True), \
+                patch.object(gpu.os, "O_NONBLOCK", 0, create=True), \
+                patch.object(gpu.os, "open", return_value=42), \
+                patch.object(gpu.os, "close") as close, \
+                patch.object(gpu.os, "fstat") as fstat:
+            for owner, mode in [(1001, 0o100600), (1000, 0o100664), (1000, 0o040700)]:
+                fstat.return_value = Mock(st_uid=owner, st_mode=mode, st_size=2621336)
+                with self.assertRaises(ValueError):
+                    gpu.open_library("candidate", 1000, 0o022)
+            self.assertEqual(close.call_count, 3)
 
     def test_cuda_memory_is_keyed_by_uuid_and_released_on_failure(self):
         cuda = Mock()

@@ -17,7 +17,11 @@ An SSH node stays online for 30 seconds after a successful sample or SSH health 
 
 If the running Linux kernel driver and the default NVML library disagree, Lumen tries the versioned system library matching the loaded driver. The SSH probe can also use a trusted copy installed by the SSH user at `~/.local/share/lumen/nvml/libnvidia-ml.so.<kernel-driver-version>`. Use the exact version in `/sys/module/nvidia/version`. No system symlinks or environment changes are required.
 
-For a non-root SSH account, the probe can reuse the same account's running nvitop copy in a private `/tmp/nvitop-<version>.<suffix>/lib/` directory. It checks the owner, directory permissions, mapped device and inode, then verifies the driver version through NVML. This temporary option lasts only while the process and file remain available. **Using driver-matched NVML** indicates that charts, history and alerts have live readings. The SSH probe checks the default library again on each poll.
+For non-root SSH accounts, the probe can recover a temporary nvitop library still mapped by a process belonging to the same user, including a worker that outlived nvitop. It requires a private `/tmp/nvitop-<version>.<suffix>/` directory, checks ownership and the mapped device and inode, then validates the loaded driver version and GPU count through NVML. It never searches arbitrary files in `/tmp`. **Using driver-matched NVML** indicates that charts, history and alerts have live readings. The GPU view identifies the library source. The mismatch warning persists until the default library works again.
+
+By default, after the temporary library returns a UUID and valid total memory for every visible GPU, the probe saves a single private copy per driver version on that SSH host at the path above. The next sample can use the copy even after all workers exit. The probe never overwrites a file. The SSH user must own the path from the home directory down, with no symlinks or group or other write access. If caching fails, temporary monitoring can continue while the mapped file is available.
+
+Set `LUMEN_SSH_NVML_CACHE=0` on the Hub to disable writes while keeping existing copies usable. Set it to `1` to also save a healthy, versioned, root-owned system NVML from `/usr/lib` or `/lib` ahead of a future driver upgrade. Restart the Hub after changing this setting. The probe never downloads libraries. Without a matching local copy or a qualifying live mapping, a version number alone cannot recover telemetry.
 
 If NVML remains unavailable, Lumen displays the kernel device list separately and records a collection issue. This list cannot establish GPU health. Missing readings stay empty and do not trigger or clear GPU alerts. On an SSH host, **GPUs → Check CUDA memory** requests a one-time free/total reading by UUID. It briefly creates CUDA contexts, can consume GPU memory and requires Python 3, GNU timeout and a working CUDA driver. The result stays out of history and alerts.
 
@@ -104,7 +108,7 @@ Replace `N1` with the SSH alias for your board. On the board as root, change int
 
 ```bash
 set -eu
-version=v0.3.11
+version=v0.3.12
 sha256sum -c lumen-hub.sha256
 useradd --system --user-group --home-dir /var/lib/lumen --no-create-home --shell /usr/sbin/nologin lumen
 install -d /opt/lumen/releases/"$version"
@@ -206,7 +210,7 @@ Build and transfer a fresh version, then run the following from the new staging 
 
 ```bash
 set -eu
-version=v0.3.11  # replace with the new build version
+version=v0.3.12  # replace with the new build version
 sha256sum -c lumen-hub.sha256
 previous=$(readlink /opt/lumen/current)
 mkdir /opt/lumen/releases/"$version"

@@ -213,7 +213,7 @@ fi
 
 echo "===GPU_NVML==="
 if [ -e /dev/nvidiactl ] || [ -d /proc/driver/nvidia/gpus ] || [ -e /dev/dxg ] || command -v nvidia-smi >/dev/null 2>&1; then
-probe GPU_NVML 4 python3 - <<'PY'
+probe GPU_NVML 4 python3 -I -B - NVML_CACHE_MODE <<'PY'
 "#, include_str!("gpu_probe.py"), r#"
 PY
 fi
@@ -2854,7 +2854,7 @@ mod tests {
             "gpus": [{"name": "A800", "index": 0, "uuid": "GPU-A", "util_pct": 98.,
                 "temp_c": 63., "memory_temp_c": 72., "vram_used_mb": 60747.3, "vram_total_mb": 81920.,
                 "throttle_reasons": [], "processes": []}],
-            "fallback": {"kind": "matched_nvml", "kernel_version": "595.91.07",
+            "fallback": {"kind": "matched_nvml", "source": "private", "kernel_version": "595.91.07",
                          "library_version": "595.112.07", "devices": []}
         });
         for matched in [true, false] {
@@ -2867,6 +2867,12 @@ mod tests {
             )?;
             assert!(snap.collection_issues.is_empty());
             assert_eq!(snap.gpu_fallback.is_some(), matched);
+            if matched {
+                assert_eq!(
+                    snap.gpu_fallback.as_ref().unwrap().source,
+                    Some(lumen_core::NvmlSource::Private)
+                );
+            }
             assert_eq!(snap.gpus[0].memory_temp_c, Some(72.));
             let point = &snap.to_gpu_points()[0];
             assert_eq!(point.util_pct, Some(98.));

@@ -1,9 +1,10 @@
 """Embedded Linux SSH probe. Never start a CUDA context during polling."""
-import ctypes, json, os, re, stat
+import ctypes, json, os, re, stat, sys, time
 from pathlib import Path
 
 VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){1,3}")
 MISMATCH = 18  # NVML_ERROR_LIB_RM_VERSION_MISMATCH
+MAX_LIBRARY_BYTES = 32 * 1024 * 1024
 
 def kernel_version():
     try:
@@ -65,57 +66,162 @@ def start_nvml(lib, expected=None):
     except (OSError, AttributeError):
         return None, None
 
-def active_nvitop_nvml(kernel):
-    # A running nvitop may already be using a private, pre-upgrade NVML.
-    # Never glob /tmp for code. Only reuse the exact executable mapping of a
-    # same-user process in its owner-only directory, pinned by an open fd.
+def user_id():
     uid = os.geteuid()
-    if not uid or uid != os.getuid():
+    return uid if uid and uid == os.getuid() else None
+
+def private_path(kernel, create=False):
+    uid = user_id()
+    home = os.environ.get("HOME", "")
+    if not uid or not VERSION.fullmatch(kernel) or not home.startswith("/") or home == "/":
         return None
-    pattern = re.compile(r"/tmp/nvitop-" + re.escape(kernel)
-                         + r"\.[a-zA-Z0-9_-]+/lib/libnvidia-ml\.so\.1")
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdecimal():
-            continue
+    folder = Path(home)
+    if os.path.realpath(home) != str(folder):
+        return None
+    for part in ("", ".local", "share", "lumen", "nvml"):
+        folder = folder / part
         try:
-            if proc.stat().st_uid != uid or (proc / "comm").read_bytes().strip() != b"nvitop":
+            info = folder.lstat()
+        except FileNotFoundError:
+            if not create or not part:
+                return None
+            folder.mkdir(mode=0o700, exist_ok=True)
+            info = folder.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+            return None
+    return folder / ("libnvidia-ml.so." + kernel)
+
+def open_library(path, owner, writable_mask):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (info.st_uid != owner or not stat.S_ISREG(info.st_mode)
+                or info.st_mode & writable_mask or not 0 < info.st_size <= MAX_LIBRARY_BYTES):
+            raise ValueError("Unsafe library")
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+def mapped_files(process, kernel, system=False):
+    # Match a live executable mapping, never a directory listing. Workers may
+    # keep the library mapped long after the original nvitop process exits.
+    uid = user_id()
+    if not uid:
+        return
+    if system:
+        pattern = re.compile(r"/(?:usr/)?lib/(?:[^/]+/)*libnvidia-ml\.so\." + re.escape(kernel))
+    else:
+        pattern = re.compile(r"/tmp/nvitop-" + re.escape(kernel)
+                             + r"\.[a-zA-Z0-9_-]+/lib/libnvidia-ml\.so\.1")
+    with (process / "maps").open(errors="replace") as mappings:
+        for line in mappings:
+            if "/libnvidia-ml.so." not in line:
                 continue
-            with (proc / "maps").open(errors="replace") as mappings:
-                for line in mappings:
-                    fields = line.split(None, 5)
-                    if len(fields) != 6 or "x" not in fields[1]:
-                        continue
-                    path = fields[5].strip()
-                    if not pattern.fullmatch(path) or os.path.realpath(path) != path:
-                        continue
+            fields = line.split(None, 5)
+            if len(fields) != 6 or "x" not in fields[1]:
+                continue
+            path = fields[5].strip()
+            if not pattern.fullmatch(path) or os.path.realpath(path) != path:
+                continue
+            try:
+                if not system:
                     directory = Path(path).parents[1].stat()
                     if directory.st_uid != uid or directory.st_mode & 0o077:
                         continue
-                    with open(path, "rb") as f:
-                        info = os.fstat(f.fileno())
-                        device = tuple(int(v, 16) for v in fields[3].split(":"))
-                        if (info.st_uid != uid or not stat.S_ISREG(info.st_mode)
-                                or info.st_nlink != 1 or info.st_ino != int(fields[4])
-                                or (os.major(info.st_dev), os.minor(info.st_dev)) != device):
-                            continue
-                        result, _ = start_nvml(load("/proc/self/fd/" + str(f.fileno())), kernel)
-                        if result:
-                            return result
+                    if Path(path).parent.stat().st_uid != uid:
+                        continue
+                with open_library(path, 0 if system else uid, 0o022 if system else 0o002) as f:
+                    info = os.fstat(f.fileno())
+                    device = tuple(int(v, 16) for v in fields[3].split(":"))
+                    if (info.st_nlink == 1 and info.st_ino == int(fields[4])
+                            and (os.major(info.st_dev), os.minor(info.st_dev)) == device):
+                        yield f
+            except (OSError, ValueError):
+                continue
+
+def active_nvitop_nvml(kernel):
+    uid = user_id()
+    if not uid:
+        return None
+    deadline = time.monotonic() + 1.5
+    for proc in Path("/proc").iterdir():
+        if time.monotonic() >= deadline:
+            break
+        if not proc.name.isdecimal():
+            continue
+        try:
+            if proc.stat().st_uid != uid:
+                continue
+            for f in mapped_files(proc, kernel):
+                result, _ = start_nvml(load("/proc/self/fd/" + str(f.fileno())), kernel)
+                if result:
+                    return result
         except (OSError, ValueError):
             continue
     return None
 
+def publish_library(source, target):
+    # The target is also a supported manual install location. Never replace
+    # anything there, even if another Hub saved a copy during this sample.
+    import tempfile
+    before = os.fstat(source.fileno())
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".nvml-")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            remaining = before.st_size
+            while remaining:
+                block = source.read(min(262144, remaining))
+                if not block:
+                    return False
+                out.write(block)
+                remaining -= len(block)
+        after = os.fstat(source.fileno())
+        if before.st_size != after.st_size or before.st_ctime_ns != after.st_ctime_ns:
+            return False
+        os.link(tmp, target)
+    finally:
+        os.unlink(tmp)
+    return True
+
+def cache_verified(driver, fallback, gpus, count, mode):
+    # The fresh process must itself have read every device through this exact
+    # library. Normal polling only saves temporary recoveries unless opted in.
+    temporary = fallback is not None and fallback.get("source") == "temporary"
+    if (mode == "off" or (not temporary and (fallback or mode != "always")) or not user_id()
+            or not count or len(gpus) != count or not driver or driver != kernel_version()
+            or not all(g.get("uuid") and g.get("vram_total_mb", 0) > 0 for g in gpus)):
+        return False
+    try:
+        target = private_path(driver)
+        if target and os.path.lexists(target):
+            return False
+        for source in mapped_files(Path("/proc/self"), driver, system=not temporary):
+            target = private_path(driver, create=True)
+            if not target:
+                return False
+            return publish_library(source, target)
+    except (OSError, ValueError):
+        pass  # A read-only home or quota failure must never discard telemetry.
+    return False
+
 def matching_nvml(kernel):
     soname = "libnvidia-ml.so." + kernel
-    candidates = [soname]
-    if os.geteuid() and os.environ.get("HOME", "").startswith("/"):
-        candidates.append(os.path.join(os.environ["HOME"], ".local/share/lumen/nvml", soname))
-    for candidate in candidates:
-        result, _ = start_nvml(load(candidate), kernel)
-        if result:
-            return result
+    result, _ = start_nvml(load(soname), kernel)
+    if result:
+        return result, "system"
     try:
-        return active_nvitop_nvml(kernel)
+        path = private_path(kernel)
+        if path:
+            with open_library(path, user_id(), 0o022) as f:
+                result, _ = start_nvml(load("/proc/self/fd/" + str(f.fileno())), kernel)
+                if result:
+                    return result, "private"
+    except (OSError, ValueError):
+        pass
+    try:
+        result = active_nvitop_nvml(kernel)
+        return (result, "temporary") if result else None
     except OSError:
         return None
 
@@ -128,15 +234,17 @@ def probe():
     # copy is available. A filename difference alone never proves failure.
     prefer_matched = kernel and version and kernel != version
     if prefer_matched:
-        result = matching_nvml(kernel)
-        if result:
+        match = matching_nvml(kernel)
+        if match:
+            result, fallback["source"] = match
             return result, fallback
     result, rc = start_nvml(primary)
     if result:
         return result, None
-    if kernel and rc == MISMATCH and not prefer_matched:
-        result = matching_nvml(kernel)
-        if result:
+    if kernel and (rc == MISMATCH or primary is None) and not prefer_matched:
+        match = matching_nvml(kernel)
+        if match:
+            result, fallback["source"] = match
             return result, fallback
     fallback["kind"] = "driver_mismatch" if rc == MISMATCH else "nvml_unavailable"
     fallback["devices"] = inventory()
@@ -316,6 +424,8 @@ if __name__ == "__main__":
                     gpus.append(gpu)
         finally:
             lib.nvmlShutdown()
+        mode = sys.argv[1] if len(sys.argv) > 1 else "auto"
+        cache_verified(driver, fallback, gpus, count, mode)
     print(json.dumps(dict(gpus=gpus, fallback=fallback)))
     if len(gpus) < count:
         raise SystemExit(1)
